@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -115,6 +116,81 @@ func (h *Handlers) Weather(w http.ResponseWriter, r *http.Request) {
 		"feels_like": fmt.Sprintf("%.0f°", data.Main.FeelsLike),
 		"icon":       icon,
 	})
+}
+
+// --- Quote of the day ---
+
+// quoteMu guards the once-a-day quote cache. ZenQuotes hands out one quote per
+// day, so we hold a successful fetch for 24h and only then refetch.
+var (
+	quoteMu   sync.Mutex
+	quoteData map[string]string // {"quote":..,"author":..}, nil until first fetch
+	quoteTS   time.Time         // time of last *successful* ZenQuotes fetch
+)
+
+// fallbackQuotes serve when ZenQuotes is unreachable, rotated by day-of-year.
+var fallbackQuotes = [...][2]string{
+	{"The only way to do great work is to love what you do.", "Steve Jobs"},
+	{"Simplicity is the ultimate sophistication.", "Leonardo da Vinci"},
+	{"Whether you think you can or you think you can't, you're right.", "Henry Ford"},
+	{"The best way to predict the future is to invent it.", "Alan Kay"},
+	{"Stay hungry, stay foolish.", "Steve Jobs"},
+	{"Well done is better than well said.", "Benjamin Franklin"},
+	{"What we think, we become.", "Buddha"},
+	{"The obstacle is the way.", "Marcus Aurelius"},
+	{"Make it work, make it right, make it fast.", "Kent Beck"},
+	{"Done is better than perfect.", "Sheryl Sandberg"},
+}
+
+type zenQuote struct {
+	Q string `json:"q"`
+	A string `json:"a"`
+}
+
+// Quote returns the quote of the day, cached 24h. On a ZenQuotes failure it
+// serves the last good quote if we have one, else a hardcoded fallback rotated
+// by day-of-year — and leaves the cache stale so the next request retries.
+func (h *Handlers) Quote(w http.ResponseWriter, r *http.Request) {
+	quoteMu.Lock()
+	defer quoteMu.Unlock()
+
+	if quoteData != nil && time.Since(quoteTS) < 24*time.Hour {
+		writeJSON(w, http.StatusOK, quoteData)
+		return
+	}
+
+	if q, a, ok := fetchZenQuote(); ok {
+		quoteData = map[string]string{"quote": q, "author": a}
+		quoteTS = time.Now()
+	} else if quoteData == nil {
+		day := time.Now().YearDay() % len(fallbackQuotes)
+		quoteData = map[string]string{
+			"quote":  fallbackQuotes[day][0],
+			"author": fallbackQuotes[day][1],
+		}
+		// quoteTS left zero so the next request retries ZenQuotes.
+	}
+
+	writeJSON(w, http.StatusOK, quoteData)
+}
+
+// fetchZenQuote pulls a random quote from ZenQuotes. Returns ok=false on any
+// network, status, decode, or empty-payload error.
+func fetchZenQuote() (quote, author string, ok bool) {
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Get("https://zenquotes.io/api/random")
+	if err != nil {
+		return "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", false
+	}
+	var data []zenQuote
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil || len(data) == 0 || data[0].Q == "" {
+		return "", "", false
+	}
+	return data[0].Q, data[0].A, true
 }
 
 // lastfmResponse is the subset of user.getrecenttracks we care about.

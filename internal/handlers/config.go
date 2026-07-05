@@ -13,6 +13,8 @@ var validWidgets = map[string]bool{
 	"weather": true,
 	"timer":   true,
 	"gif":     true,
+	"quote":   true,
+	"pet":     true,
 }
 
 // configPatch is the request body for PUT /config. Pointers distinguish

@@ -40,6 +40,9 @@ func main() {
 	mux.HandleFunc("GET /widget/clock", h.Clock)
 	mux.HandleFunc("GET /widget/weather", h.Weather)
 	mux.HandleFunc("GET /widget/spotify", h.Spotify)
+	mux.HandleFunc("GET /widget/quote", h.Quote)
+	mux.HandleFunc("GET /widget/pet", h.Pet)
+	mux.HandleFunc("POST /widget/pet/feed", h.FeedPet)
 
 	// Power standby
 	mux.HandleFunc("POST /api/power", h.SetPower)

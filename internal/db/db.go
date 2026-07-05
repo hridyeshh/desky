@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"time"
 
 	_ "github.com/lib/pq"
 )
@@ -100,7 +101,56 @@ func (d *DB) Migrate() error {
 		}
 		log.Println("seeded default config: clock / gif / music")
 	}
+
+	// Digital pet: single-row table tracking feeding + happiness baseline.
+	if _, err := d.conn.Exec(`
+		CREATE TABLE IF NOT EXISTS pet (
+			id               INTEGER PRIMARY KEY DEFAULT 1,
+			happiness        INTEGER DEFAULT 80,
+			last_fed         TIMESTAMPTZ DEFAULT NOW(),
+			last_interaction TIMESTAMPTZ DEFAULT NOW(),
+			name             TEXT DEFAULT 'Pixel',
+			CONSTRAINT pet_single_row CHECK (id = 1)
+		)
+	`); err != nil {
+		return fmt.Errorf("create pet table: %w", err)
+	}
+	if _, err := d.conn.Exec(`INSERT INTO pet (id) VALUES (1) ON CONFLICT (id) DO NOTHING`); err != nil {
+		return fmt.Errorf("seed pet: %w", err)
+	}
+
 	return nil
+}
+
+// Pet is the digital-pet row. Happiness is the baseline recorded at LastFed;
+// the current displayed happiness is that baseline minus time-based decay,
+// computed in the handler.
+type Pet struct {
+	Name      string    `json:"name"`
+	Happiness int       `json:"happiness"`
+	LastFed   time.Time `json:"last_fed"`
+}
+
+// GetPet returns the single pet row.
+func (d *DB) GetPet() (Pet, error) {
+	var p Pet
+	err := d.conn.QueryRow(`SELECT name, happiness, last_fed FROM pet WHERE id = 1`).
+		Scan(&p.Name, &p.Happiness, &p.LastFed)
+	if err != nil {
+		return p, fmt.Errorf("get pet: %w", err)
+	}
+	return p, nil
+}
+
+// FeedPet sets the happiness baseline and resets the feed/interaction clocks.
+func (d *DB) FeedPet(happiness int) (Pet, error) {
+	if _, err := d.conn.Exec(
+		`UPDATE pet SET happiness = $1, last_fed = NOW(), last_interaction = NOW() WHERE id = 1`,
+		happiness,
+	); err != nil {
+		return Pet{}, fmt.Errorf("feed pet: %w", err)
+	}
+	return d.GetPet()
 }
 
 // GetConfig returns the single config row.
