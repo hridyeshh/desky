@@ -174,6 +174,35 @@ func (h *Handlers) Quote(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, quoteData)
 }
 
+// ShuffleQuote resets the quote cache and immediately fetches a new random
+// quote from ZenQuotes, bypassing the normal 24-hour hold. The fresh quote is
+// returned in the response so the caller can confirm the update without a
+// second round-trip. On ZenQuotes failure a fallback from a different day
+// offset is used so the screen still shows something different.
+func (h *Handlers) ShuffleQuote(w http.ResponseWriter, r *http.Request) {
+	quoteMu.Lock()
+	defer quoteMu.Unlock()
+
+	// Zero the timestamp so the cache is considered expired.
+	quoteTS = time.Time{}
+
+	if q, a, ok := fetchZenQuote(); ok {
+		quoteData = map[string]string{"quote": q, "author": a}
+		quoteTS = time.Now()
+	} else {
+		// Fallback: rotate one slot forward from today so users see a
+		// different aphorism even when ZenQuotes is unreachable.
+		day := (time.Now().YearDay() + 1) % len(fallbackQuotes)
+		quoteData = map[string]string{
+			"quote":  fallbackQuotes[day][0],
+			"author": fallbackQuotes[day][1],
+		}
+		// quoteTS left zero so the next regular request will retry ZenQuotes.
+	}
+
+	writeJSON(w, http.StatusOK, quoteData)
+}
+
 // fetchZenQuote pulls a random quote from ZenQuotes. Returns ok=false on any
 // network, status, decode, or empty-payload error.
 func fetchZenQuote() (quote, author string, ok bool) {
