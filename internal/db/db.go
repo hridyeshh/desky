@@ -121,7 +121,99 @@ func (d *DB) Migrate() error {
 		return fmt.Errorf("seed pet: %w", err)
 	}
 
+	// "Hey Desky" voice assistant: single-row conversation state, upserted.
+	// state is one of 'idle', 'thinking', 'answered'.
+	if _, err := d.conn.Exec(`
+		CREATE TABLE IF NOT EXISTS voice_conversation (
+			id         INTEGER PRIMARY KEY DEFAULT 1,
+			question   TEXT DEFAULT '',
+			answer     TEXT DEFAULT '',
+			state      TEXT DEFAULT 'idle',
+			updated_at TIMESTAMPTZ DEFAULT NOW(),
+			CONSTRAINT voice_single_row CHECK (id = 1)
+		)
+	`); err != nil {
+		return fmt.Errorf("create voice_conversation table: %w", err)
+	}
+	if _, err := d.conn.Exec(`INSERT INTO voice_conversation (id) VALUES (1) ON CONFLICT (id) DO NOTHING`); err != nil {
+		return fmt.Errorf("seed voice_conversation: %w", err)
+	}
+
 	return nil
+}
+
+// VoiceConversation is the single-row "Hey Desky" state.
+type VoiceConversation struct {
+	Question  string    `json:"question"`
+	Answer    string    `json:"answer"`
+	State     string    `json:"state"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// GetVoice returns the current voice conversation row.
+func (d *DB) GetVoice() (VoiceConversation, error) {
+	var v VoiceConversation
+	err := d.conn.QueryRow(
+		`SELECT question, answer, state, updated_at FROM voice_conversation WHERE id = 1`,
+	).Scan(&v.Question, &v.Answer, &v.State, &v.UpdatedAt)
+	if err != nil {
+		return v, fmt.Errorf("get voice: %w", err)
+	}
+	return v, nil
+}
+
+// SetVoiceThinking records a new question and flips state to 'thinking',
+// clearing any previous answer.
+func (d *DB) SetVoiceThinking(question string) (VoiceConversation, error) {
+	if _, err := d.conn.Exec(
+		`UPDATE voice_conversation SET question = $1, answer = '', state = 'thinking', updated_at = NOW() WHERE id = 1`,
+		question,
+	); err != nil {
+		return VoiceConversation{}, fmt.Errorf("set voice thinking: %w", err)
+	}
+	return d.GetVoice()
+}
+
+// SetVoiceAnswered stores Claude's answer and flips state to 'answered'.
+func (d *DB) SetVoiceAnswered(answer string) (VoiceConversation, error) {
+	if _, err := d.conn.Exec(
+		`UPDATE voice_conversation SET answer = $1, state = 'answered', updated_at = NOW() WHERE id = 1`,
+		answer,
+	); err != nil {
+		return VoiceConversation{}, fmt.Errorf("set voice answered: %w", err)
+	}
+	return d.GetVoice()
+}
+
+// SetVoiceIdle resets state to 'idle' and clears the answer. Used on Claude
+// failure so state is never left stuck on 'thinking'.
+func (d *DB) SetVoiceIdle() (VoiceConversation, error) {
+	if _, err := d.conn.Exec(
+		`UPDATE voice_conversation SET answer = '', state = 'idle', updated_at = NOW() WHERE id = 1`,
+	); err != nil {
+		return VoiceConversation{}, fmt.Errorf("set voice idle: %w", err)
+	}
+	return d.GetVoice()
+}
+
+// ExpireAnsweredVoice flips state back to 'idle' if it has been 'answered' for
+// more than olderThanSecs seconds, keeping the question/answer text as history.
+// Returns the row and whether it changed. Used by the auto-idle reaper.
+func (d *DB) ExpireAnsweredVoice(olderThanSecs int) (VoiceConversation, bool, error) {
+	res, err := d.conn.Exec(
+		`UPDATE voice_conversation SET state = 'idle', updated_at = NOW()
+		 WHERE id = 1 AND state = 'answered' AND updated_at < NOW() - make_interval(secs => $1)`,
+		olderThanSecs,
+	)
+	if err != nil {
+		return VoiceConversation{}, false, fmt.Errorf("expire voice: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return VoiceConversation{}, false, nil
+	}
+	v, err := d.GetVoice()
+	return v, true, err
 }
 
 // Pet is the digital-pet row. Happiness is the baseline recorded at LastFed;

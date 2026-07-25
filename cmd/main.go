@@ -32,6 +32,10 @@ func main() {
 
 	h := handlers.New(database)
 
+	// "Hey Desky" voice assistant: reap 'answered' state back to 'idle' ~25s
+	// after the answer so the screen widget auto-clears.
+	go h.VoiceIdleLoop()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.Health)
 	mux.HandleFunc("GET /config", h.GetConfig)
@@ -57,6 +61,10 @@ func main() {
 
 	// GIF upload (Cloudinary)
 	mux.HandleFunc("POST /api/upload-gif", h.UploadGIF)
+
+	// "Hey Desky" voice assistant
+	mux.HandleFunc("POST /voice/ask", h.Ask)
+	mux.HandleFunc("GET /voice/latest", h.Latest)
 
 	port := os.Getenv("PORT")
 	if port == "" {
