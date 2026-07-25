@@ -22,6 +22,16 @@ const voiceModel = "claude-sonnet-4-6"
 // flips it back to 'idle' so the screen widget auto-clears.
 const voiceIdleAfter = 25 // seconds
 
+// voiceSystemPrompt constrains Claude's answer to plain text suitable for a
+// 240x320 screen and text-to-speech: no markdown, short, no data-freshness
+// disclaimers unless relevant.
+const voiceSystemPrompt = "You are Desky, a voice assistant on a small desk display. " +
+	"Answer the question directly and conversationally, in plain text only — no markdown formatting, " +
+	"no headers, no bold/italic asterisks, no bullet points, no emoji, no horizontal rules. " +
+	"Keep your answer to 2-4 short sentences maximum, since this will be shown on a small screen and " +
+	"read aloud via text-to-speech. If the question involves current data (prices, scores, news), state " +
+	"the key number or fact plainly and skip disclaimers about data freshness unless directly relevant."
+
 // askRequest is the body for POST /voice/ask.
 type askRequest struct {
 	Question string `json:"question"`
@@ -152,6 +162,7 @@ func askClaude(question string) (string, error) {
 		body, err := json.Marshal(map[string]any{
 			"model":      voiceModel,
 			"max_tokens": 1024,
+			"system":     voiceSystemPrompt,
 			"messages":   messages,
 			"tools": []map[string]any{
 				{"type": "web_search_20260209", "name": "web_search"},
