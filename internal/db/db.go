@@ -22,12 +22,13 @@ type Config struct {
 	// Per-screen countdown timers. TimerEndN is the absolute Unix time (seconds)
 	// at which the timer hits zero; 0 means no active timer. PrevN is the widget
 	// to revert to after the "TIME'S UP" flash ends.
-	TimerEnd1 int64  `json:"timer_end_1"`
-	TimerEnd2 int64  `json:"timer_end_2"`
-	TimerEnd3 int64  `json:"timer_end_3"`
-	Prev1     string `json:"prev_1"`
-	Prev2     string `json:"prev_2"`
-	Prev3     string `json:"prev_3"`
+	TimerEnd1  int64  `json:"timer_end_1"`
+	TimerEnd2  int64  `json:"timer_end_2"`
+	TimerEnd3  int64  `json:"timer_end_3"`
+	Prev1      string `json:"prev_1"`
+	Prev2      string `json:"prev_2"`
+	Prev3      string `json:"prev_3"`
+	Brightness int    `json:"brightness"`
 }
 
 // DB wraps the sql.DB connection.
@@ -80,6 +81,7 @@ func (d *DB) Migrate() error {
 		`ALTER TABLE config ADD COLUMN IF NOT EXISTS prev_1 TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE config ADD COLUMN IF NOT EXISTS prev_2 TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE config ADD COLUMN IF NOT EXISTS prev_3 TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE config ADD COLUMN IF NOT EXISTS brightness INTEGER NOT NULL DEFAULT 100`,
 	} {
 		if _, err := d.conn.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate config columns: %w", err)
@@ -158,10 +160,10 @@ func (d *DB) GetConfig() (Config, error) {
 	var c Config
 	err := d.conn.QueryRow(
 		`SELECT screen1, screen2, screen3, power_state, gif_url_1, gif_url_2, gif_url_3,
-		        timer_end_1, timer_end_2, timer_end_3, prev_1, prev_2, prev_3
+		        timer_end_1, timer_end_2, timer_end_3, prev_1, prev_2, prev_3, brightness
 		 FROM config WHERE id = 1`,
 	).Scan(&c.Screen1, &c.Screen2, &c.Screen3, &c.PowerState, &c.GifURL1, &c.GifURL2, &c.GifURL3,
-		&c.TimerEnd1, &c.TimerEnd2, &c.TimerEnd3, &c.Prev1, &c.Prev2, &c.Prev3)
+		&c.TimerEnd1, &c.TimerEnd2, &c.TimerEnd3, &c.Prev1, &c.Prev2, &c.Prev3, &c.Brightness)
 	if err != nil {
 		return c, fmt.Errorf("get config: %w", err)
 	}
@@ -170,17 +172,18 @@ func (d *DB) GetConfig() (Config, error) {
 
 // UpdateConfig applies partial updates. Any non-nil field is written; nil
 // fields are left unchanged. Returns the updated full config.
-func (d *DB) UpdateConfig(screen1, screen2, screen3, gifURL1, gifURL2, gifURL3 *string) (Config, error) {
+func (d *DB) UpdateConfig(screen1, screen2, screen3, gifURL1, gifURL2, gifURL3 *string, brightness *int) (Config, error) {
 	_, err := d.conn.Exec(`
 		UPDATE config SET
-			screen1   = COALESCE($1, screen1),
-			screen2   = COALESCE($2, screen2),
-			screen3   = COALESCE($3, screen3),
-			gif_url_1 = COALESCE($4, gif_url_1),
-			gif_url_2 = COALESCE($5, gif_url_2),
-			gif_url_3 = COALESCE($6, gif_url_3)
+			screen1    = COALESCE($1, screen1),
+			screen2    = COALESCE($2, screen2),
+			screen3    = COALESCE($3, screen3),
+			gif_url_1  = COALESCE($4, gif_url_1),
+			gif_url_2  = COALESCE($5, gif_url_2),
+			gif_url_3  = COALESCE($6, gif_url_3),
+			brightness = COALESCE($7, brightness)
 		WHERE id = 1
-	`, screen1, screen2, screen3, gifURL1, gifURL2, gifURL3)
+	`, screen1, screen2, screen3, gifURL1, gifURL2, gifURL3, brightness)
 	if err != nil {
 		return Config{}, fmt.Errorf("update config: %w", err)
 	}

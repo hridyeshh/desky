@@ -20,12 +20,13 @@ var validWidgets = map[string]bool{
 // configPatch is the request body for PUT /config. Pointers distinguish
 // "absent" (nil, leave unchanged) from "set to value".
 type configPatch struct {
-	Screen1 *string `json:"screen1"`
-	Screen2 *string `json:"screen2"`
-	Screen3 *string `json:"screen3"`
-	GifURL1 *string `json:"gif_url_1"`
-	GifURL2 *string `json:"gif_url_2"`
-	GifURL3 *string `json:"gif_url_3"`
+	Screen1    *string `json:"screen1"`
+	Screen2    *string `json:"screen2"`
+	Screen3    *string `json:"screen3"`
+	GifURL1    *string `json:"gif_url_1"`
+	GifURL2    *string `json:"gif_url_2"`
+	GifURL3    *string `json:"gif_url_3"`
+	Brightness *int    `json:"brightness"`
 }
 
 // validWidget returns an error if w is not a known widget name.
@@ -59,8 +60,14 @@ func (h *Handlers) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if patch.Screen1 == nil && patch.Screen2 == nil && patch.Screen3 == nil &&
-		patch.GifURL1 == nil && patch.GifURL2 == nil && patch.GifURL3 == nil {
-		writeError(w, http.StatusBadRequest, "no screen fields provided")
+		patch.GifURL1 == nil && patch.GifURL2 == nil && patch.GifURL3 == nil &&
+		patch.Brightness == nil {
+		writeError(w, http.StatusBadRequest, "no fields provided")
+		return
+	}
+
+	if patch.Brightness != nil && (*patch.Brightness < 10 || *patch.Brightness > 100) {
+		writeError(w, http.StatusBadRequest, "brightness must be between 10 and 100")
 		return
 	}
 
@@ -81,6 +88,7 @@ func (h *Handlers) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	cfg, err := h.DB.UpdateConfig(
 		patch.Screen1, patch.Screen2, patch.Screen3,
 		patch.GifURL1, patch.GifURL2, patch.GifURL3,
+		patch.Brightness,
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update config")
