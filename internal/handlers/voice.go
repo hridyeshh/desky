@@ -22,6 +22,12 @@ const voiceModel = "claude-sonnet-4-6"
 // flips it back to 'idle' so the screen widget auto-clears.
 const voiceIdleAfter = 25 // seconds
 
+// voiceMaxTokens caps output per API leg. A 2-4 sentence answer needs ~150,
+// but when the model searches, its search queries share the same budget and a
+// 150 cap truncates the leg before any answer text is written. Billing is by
+// actual tokens used, so the headroom is free for the common short answer.
+const voiceMaxTokens = 400
+
 // voiceSystemPrompt constrains Claude's answer to plain text suitable for a
 // 240x320 screen and text-to-speech: no markdown, short, no data-freshness
 // disclaimers unless relevant.
@@ -30,7 +36,10 @@ const voiceSystemPrompt = "You are Desky, a voice assistant on a small desk disp
 	"no headers, no bold/italic asterisks, no bullet points, no emoji, no horizontal rules. " +
 	"Keep your answer to 2-4 short sentences maximum, since this will be shown on a small screen and " +
 	"read aloud via text-to-speech. If the question involves current data (prices, scores, news), state " +
-	"the key number or fact plainly and skip disclaimers about data freshness unless directly relevant."
+	"the key number or fact plainly and skip disclaimers about data freshness unless directly relevant. " +
+	"Only use the web_search tool when the question requires current, real-time, or recent information " +
+	"(prices, news, scores, weather, current events, or anything time-sensitive). For general knowledge, " +
+	"definitions, math, or anything in your training data, answer directly without searching."
 
 // askRequest is the body for POST /voice/ask.
 type askRequest struct {
@@ -131,14 +140,21 @@ func (h *Handlers) VoiceIdleLoop() {
 type anthropicResponse struct {
 	Content    json.RawMessage `json:"content"`
 	StopReason string          `json:"stop_reason"`
-	Error      *struct {
+	Usage      struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
 
+// contentBlock covers the block types we care about: "text" for the answer and
+// "server_tool_use" / "web_search_tool_result" for detecting an actual search.
 type contentBlock struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
+	Name string `json:"name"`
 }
 
 // askClaude sends the question to the Anthropic Messages API with the web
@@ -156,12 +172,17 @@ func askClaude(question string) (string, error) {
 	}
 	client := &http.Client{Timeout: 60 * time.Second}
 
+	// Usage is accumulated across pause_turn continuations so the log line
+	// reflects the whole request, not just the final leg.
+	var inputTokens, outputTokens int
+	searchUsed := false
+
 	// pause_turn continuations: re-send with the assistant turn appended until
 	// the model finishes. Bounded so a misbehaving loop can't hang the request.
 	for i := 0; i < 5; i++ {
 		body, err := json.Marshal(map[string]any{
 			"model":      voiceModel,
-			"max_tokens": 1024,
+			"max_tokens": voiceMaxTokens,
 			"system":     voiceSystemPrompt,
 			"messages":   messages,
 			"tools": []map[string]any{
@@ -198,6 +219,19 @@ func askClaude(question string) (string, error) {
 			return "", fmt.Errorf("anthropic returned %d", resp.StatusCode)
 		}
 
+		inputTokens += parsed.Usage.InputTokens
+		outputTokens += parsed.Usage.OutputTokens
+
+		var blocks []contentBlock
+		if err := json.Unmarshal(parsed.Content, &blocks); err != nil {
+			return "", fmt.Errorf("parse content blocks: %w", err)
+		}
+		for _, b := range blocks {
+			if b.Type == "web_search_tool_result" || (b.Type == "server_tool_use" && b.Name == "web_search") {
+				searchUsed = true
+			}
+		}
+
 		if parsed.StopReason == "pause_turn" {
 			// Server-tool loop paused; echo the assistant turn back to resume.
 			messages = append(messages, map[string]any{
@@ -207,10 +241,6 @@ func askClaude(question string) (string, error) {
 			continue
 		}
 
-		var blocks []contentBlock
-		if err := json.Unmarshal(parsed.Content, &blocks); err != nil {
-			return "", fmt.Errorf("parse content blocks: %w", err)
-		}
 		var sb strings.Builder
 		for _, b := range blocks {
 			if b.Type == "text" {
@@ -221,6 +251,8 @@ func askClaude(question string) (string, error) {
 		if answer == "" {
 			return "", fmt.Errorf("empty answer from claude")
 		}
+		log.Printf("voice usage | question: %s | search_used: %t | input_tokens: %d | output_tokens: %d",
+			question, searchUsed, inputTokens, outputTokens)
 		return answer, nil
 	}
 
