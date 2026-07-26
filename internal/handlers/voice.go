@@ -18,9 +18,15 @@ import (
 // exists in this codebase, so this is the single source of truth.
 const voiceModel = "claude-sonnet-4-6"
 
-// voiceIdleAfter is how long an 'answered' state lingers before the reaper
-// flips it back to 'idle' so the screen widget auto-clears.
-const voiceIdleAfter = 25 // seconds
+// How long each transient state lingers before the reaper flips it back to
+// 'idle' and the screen reverts to its normally configured widget. An answer
+// stays up long enough to read; an error clears fast; 'listening' only needs a
+// backstop for a false wake-word trigger that never sends a question.
+const (
+	voiceIdleAfter      = 25 // seconds in 'answered'
+	voiceErrorIdleAfter = 4  // seconds in 'error'
+	voiceListenTimeout  = 20 // seconds in 'listening' with no follow-up
+)
 
 // voiceMaxTokens caps output per API leg. A 2-4 sentence answer needs ~150,
 // but when the model searches, its search queries share the same budget and a
@@ -59,6 +65,19 @@ func (h *Handlers) broadcastVoice(v db.VoiceConversation) {
 	}
 }
 
+// Listening handles POST /voice/listening: the Pi calls this the instant the
+// wake word fires, before recording starts, so the screen can react immediately
+// rather than waiting for transcription.
+func (h *Handlers) Listening(w http.ResponseWriter, r *http.Request) {
+	v, err := h.DB.SetVoiceListening()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not set listening state")
+		return
+	}
+	h.broadcastVoice(v)
+	writeJSON(w, http.StatusOK, map[string]string{"state": v.State})
+}
+
 // Ask handles POST /voice/ask: records the question as 'thinking', calls Claude
 // with web search enabled synchronously, then records the answer as 'answered'.
 // Each state change is broadcast over SSE.
@@ -85,9 +104,10 @@ func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
 	answer, err := askClaude(question)
 	if err != nil {
 		log.Printf("voice: claude call failed: %v", err)
-		// Never leave state stuck on 'thinking'.
-		if idle, derr := h.DB.SetVoiceIdle(); derr == nil {
-			h.broadcastVoice(idle)
+		// Never leave state stuck on 'thinking'. 'error' shows Byte's error
+		// face; the reaper clears it back to 'idle' a few seconds later.
+		if errState, derr := h.DB.SetVoiceError(); derr == nil {
+			h.broadcastVoice(errState)
 		}
 		writeError(w, http.StatusInternalServerError, "assistant unavailable")
 		return
@@ -121,10 +141,12 @@ func (h *Handlers) Latest(w http.ResponseWriter, r *http.Request) {
 // VoiceIdleLoop is a background reaper: every 10s it flips an 'answered' row
 // older than voiceIdleAfter seconds back to 'idle' and broadcasts the change.
 func (h *Handlers) VoiceIdleLoop() {
-	ticker := time.NewTicker(10 * time.Second)
+	// 2s cadence: the shortest timeout (error, 4s) needs to clear promptly, or
+	// the screen sits on a dead state longer than the state itself lasts.
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
-		v, changed, err := h.DB.ExpireAnsweredVoice(voiceIdleAfter)
+		v, changed, err := h.DB.ExpireStaleVoice(voiceIdleAfter, voiceErrorIdleAfter, voiceListenTimeout)
 		if err != nil {
 			log.Printf("voice: idle reaper: %v", err)
 			continue

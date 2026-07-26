@@ -122,7 +122,9 @@ func (d *DB) Migrate() error {
 	}
 
 	// "Hey Desky" voice assistant: single-row conversation state, upserted.
-	// state is one of 'idle', 'thinking', 'answered'.
+	// state is one of 'idle', 'listening', 'thinking', 'speaking', 'answered',
+	// 'error'. The column is plain TEXT with no CHECK constraint, so widening
+	// the set of states needs no migration.
 	if _, err := d.conn.Exec(`
 		CREATE TABLE IF NOT EXISTS voice_conversation (
 			id         INTEGER PRIMARY KEY DEFAULT 1,
@@ -162,6 +164,28 @@ func (d *DB) GetVoice() (VoiceConversation, error) {
 	return v, nil
 }
 
+// SetVoiceListening flips state to 'listening' the instant the Pi hears the
+// wake word, clearing the previous exchange so the screen shows a fresh prompt.
+func (d *DB) SetVoiceListening() (VoiceConversation, error) {
+	if _, err := d.conn.Exec(
+		`UPDATE voice_conversation SET question = '', answer = '', state = 'listening', updated_at = NOW() WHERE id = 1`,
+	); err != nil {
+		return VoiceConversation{}, fmt.Errorf("set voice listening: %w", err)
+	}
+	return d.GetVoice()
+}
+
+// SetVoiceError flips state to 'error' after a failed exchange, keeping the
+// question so the screen can show what was misheard. The reaper clears it.
+func (d *DB) SetVoiceError() (VoiceConversation, error) {
+	if _, err := d.conn.Exec(
+		`UPDATE voice_conversation SET answer = '', state = 'error', updated_at = NOW() WHERE id = 1`,
+	); err != nil {
+		return VoiceConversation{}, fmt.Errorf("set voice error: %w", err)
+	}
+	return d.GetVoice()
+}
+
 // SetVoiceThinking records a new question and flips state to 'thinking',
 // clearing any previous answer.
 func (d *DB) SetVoiceThinking(question string) (VoiceConversation, error) {
@@ -196,14 +220,21 @@ func (d *DB) SetVoiceIdle() (VoiceConversation, error) {
 	return d.GetVoice()
 }
 
-// ExpireAnsweredVoice flips state back to 'idle' if it has been 'answered' for
-// more than olderThanSecs seconds, keeping the question/answer text as history.
+// ExpireStaleVoice flips state back to 'idle' once the current state has been
+// held longer than its timeout, keeping the question/answer text as history.
+// Each state clears on its own clock: an answer lingers so it can be read, an
+// error clears fast so the screen returns to its normal widget, and 'listening'
+// has a backstop so a false wake-word trigger can't pin the screen forever.
 // Returns the row and whether it changed. Used by the auto-idle reaper.
-func (d *DB) ExpireAnsweredVoice(olderThanSecs int) (VoiceConversation, bool, error) {
+func (d *DB) ExpireStaleVoice(answeredSecs, errorSecs, listeningSecs int) (VoiceConversation, bool, error) {
 	res, err := d.conn.Exec(
 		`UPDATE voice_conversation SET state = 'idle', updated_at = NOW()
-		 WHERE id = 1 AND state = 'answered' AND updated_at < NOW() - make_interval(secs => $1)`,
-		olderThanSecs,
+		 WHERE id = 1 AND (
+		     (state = 'answered'  AND updated_at < NOW() - make_interval(secs => $1)) OR
+		     (state = 'error'     AND updated_at < NOW() - make_interval(secs => $2)) OR
+		     (state = 'listening' AND updated_at < NOW() - make_interval(secs => $3))
+		 )`,
+		answeredSecs, errorSecs, listeningSecs,
 	)
 	if err != nil {
 		return VoiceConversation{}, false, fmt.Errorf("expire voice: %w", err)

@@ -63,6 +63,7 @@ func main() {
 	mux.HandleFunc("POST /api/upload-gif", h.UploadGIF)
 
 	// "Hey Desky" voice assistant
+	mux.HandleFunc("POST /voice/listening", h.Listening)
 	mux.HandleFunc("POST /voice/ask", h.Ask)
 	mux.HandleFunc("GET /voice/latest", h.Latest)
 
