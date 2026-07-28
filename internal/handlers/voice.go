@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"strings"
@@ -92,7 +93,14 @@ func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "question is required")
 		return
 	}
+	h.answerQuestion(w, question)
+}
 
+// answerQuestion runs the thinking -> answered/error state machine for a
+// question already extracted from the request. Shared by Ask (question arrives
+// as JSON) and Audio (question arrives as speech), so both paths broadcast the
+// same states in the same order.
+func (h *Handlers) answerQuestion(w http.ResponseWriter, question string) {
 	// Immediately reflect the pending question so the Pi can show "thinking".
 	v, err := h.DB.SetVoiceThinking(question)
 	if err != nil {
@@ -125,6 +133,137 @@ func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
 		"answer":   v.Answer,
 		"state":    v.State,
 	})
+}
+
+// --- Speech to text ---
+
+// Groq hosts Whisper. The turbo model is the cheap fast one, which is what a
+// single short question wants — accuracy past this is wasted on 2-3 seconds of
+// desk-distance speech.
+const (
+	groqTranscribeURL = "https://api.groq.com/openai/v1/audio/transcriptions"
+	groqModel         = "whisper-large-v3-turbo"
+)
+
+// maxAudioBytes caps an upload. MAX_RECORD_SEC on the Pi is 8s of 16 kHz mono
+// int16 — about 256 KB — so 2 MB is generous headroom without letting a stuck
+// recorder post something enormous.
+const maxAudioBytes = 2 << 20
+
+// Audio handles POST /voice/audio: the Pi uploads the .wav it recorded after
+// the wake word, we transcribe it, and the transcript enters the same flow as a
+// typed question.
+//
+// Transcription lives here rather than on the Pi so the Groq key stays with the
+// other secrets on the server — the Pi holds none and has no mechanism to.
+func (h *Handlers) Audio(w http.ResponseWriter, r *http.Request) {
+	if os.Getenv("GROQ_API_KEY") == "" {
+		writeError(w, http.StatusServiceUnavailable, "transcription not configured (set GROQ_API_KEY)")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAudioBytes)
+	if err := r.ParseMultipartForm(maxAudioBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "file too large or malformed multipart form")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, `missing form field "file"`)
+		return
+	}
+	defer file.Close()
+
+	question, err := transcribe(file, header.Filename)
+	if err != nil {
+		log.Printf("voice: transcription failed: %v", err)
+		// Leaving the row on 'listening' would strand Byte's listening face for
+		// the full timeout. The error face is the honest signal, and the reaper
+		// clears it in a few seconds.
+		if errState, derr := h.DB.SetVoiceError(); derr == nil {
+			h.broadcastVoice(errState)
+		}
+		writeError(w, http.StatusBadGateway, "could not transcribe audio")
+		return
+	}
+
+	// Whisper returns "" or filler for a recording that caught no speech — a
+	// false wake-word trigger, or a question that never came. Not an error
+	// worth Byte's red face, but there is nothing to ask Claude either.
+	if question == "" {
+		if idle, derr := h.DB.SetVoiceIdle(); derr == nil {
+			h.broadcastVoice(idle)
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"state": "idle", "question": ""})
+		return
+	}
+
+	h.answerQuestion(w, question)
+}
+
+// transcribe forwards the audio to Groq's Whisper endpoint and returns the
+// recognised text.
+func transcribe(audio io.Reader, filename string) (string, error) {
+	if filename == "" {
+		filename = "audio.wav"
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	if err := mw.WriteField("model", groqModel); err != nil {
+		return "", fmt.Errorf("build request: %w", err)
+	}
+	// Whisper hallucinates confident nonsense on silence; asking for plain text
+	// keeps the reply to the transcript alone.
+	if err := mw.WriteField("response_format", "text"); err != nil {
+		return "", fmt.Errorf("build request: %w", err)
+	}
+	part, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		return "", fmt.Errorf("build request: %w", err)
+	}
+	if _, err := io.Copy(part, audio); err != nil {
+		return "", fmt.Errorf("read audio: %w", err)
+	}
+	if err := mw.Close(); err != nil {
+		return "", fmt.Errorf("build request: %w", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, groqTranscribeURL, &body)
+	if err != nil {
+		return "", fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("GROQ_API_KEY"))
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("groq unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("groq returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return cleanTranscript(string(raw)), nil
+}
+
+// cleanTranscript trims the transcript and drops the handful of stock phrases
+// Whisper emits for silence. Without this a false trigger sends "Thank you." to
+// Claude and Byte answers a question nobody asked.
+func cleanTranscript(s string) string {
+	s = strings.TrimSpace(s)
+	switch strings.ToLower(strings.Trim(s, ".!? ")) {
+	case "", "you", "thank you", "thanks for watching", "thank you for watching",
+		"bye", "okay", "ok", "so", "uh", "um":
+		return ""
+	}
+	return s
 }
 
 // Latest handles GET /voice/latest: returns the current conversation row so a

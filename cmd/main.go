@@ -65,6 +65,7 @@ func main() {
 	// "Hey Desky" voice assistant
 	mux.HandleFunc("POST /voice/listening", h.Listening)
 	mux.HandleFunc("POST /voice/ask", h.Ask)
+	mux.HandleFunc("POST /voice/audio", h.Audio)
 	mux.HandleFunc("GET /voice/latest", h.Latest)
 
 	port := os.Getenv("PORT")
