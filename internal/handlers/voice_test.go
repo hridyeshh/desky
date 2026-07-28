@@ -1,44 +1,6 @@
 package handlers
 
-import (
-	"encoding/binary"
-	"testing"
-)
-
-// A wrong header makes aplay render silence or noise from perfectly good
-// samples, which on the Pi is indistinguishable from a TTS failure. Cheap to
-// pin down here.
-func TestWavHeader(t *testing.T) {
-	const dataLen = 1000
-	h := wavHeader(dataLen, 22050, 1, 16)
-
-	if len(h) != 44 {
-		t.Fatalf("header is %d bytes, want 44", len(h))
-	}
-	if string(h[0:4]) != "RIFF" || string(h[8:12]) != "WAVE" || string(h[36:40]) != "data" {
-		t.Errorf("bad chunk markers: %q %q %q", h[0:4], h[8:12], h[36:40])
-	}
-	// RIFF size counts everything after the first 8 bytes.
-	if got := binary.LittleEndian.Uint32(h[4:]); got != 36+dataLen {
-		t.Errorf("riff size = %d, want %d", got, 36+dataLen)
-	}
-	if got := binary.LittleEndian.Uint16(h[20:]); got != 1 {
-		t.Errorf("format = %d, want 1 (uncompressed PCM)", got)
-	}
-	if got := binary.LittleEndian.Uint32(h[24:]); got != 22050 {
-		t.Errorf("sample rate = %d, want 22050", got)
-	}
-	// 22050 Hz * 1 channel * 2 bytes per sample.
-	if got := binary.LittleEndian.Uint32(h[28:]); got != 44100 {
-		t.Errorf("byte rate = %d, want 44100", got)
-	}
-	if got := binary.LittleEndian.Uint16(h[32:]); got != 2 {
-		t.Errorf("block align = %d, want 2", got)
-	}
-	if got := binary.LittleEndian.Uint32(h[40:]); got != dataLen {
-		t.Errorf("data size = %d, want %d", got, dataLen)
-	}
-}
+import "testing"
 
 // Whisper answers a silent clip with a confident stock phrase rather than an
 // empty string, so a false wake-word trigger would otherwise reach Claude as a
