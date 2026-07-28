@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -322,6 +323,149 @@ func cleanTranscript(s string) string {
 		return ""
 	}
 	return s
+}
+
+// --- Text to speech ---
+
+const (
+	elevenTTSURL = "https://api.elevenlabs.io/v1/text-to-speech/"
+	// Turbo trades a little fidelity for latency, which is the right way round
+	// here: the answer is already ~20s behind the question by the time it
+	// arrives, and nobody is auditioning the voice.
+	elevenModel = "eleven_turbo_v2_5"
+	// Rachel, a stock English voice. Override with ELEVENLABS_VOICE_ID to swap
+	// it without a deploy.
+	elevenDefaultVoice = "21m00Tcm4TlvDq8ikWAM"
+
+	// Raw PCM rather than the default MP3: the Pi has aplay and nothing else —
+	// no mpg123, no ffmpeg — so MP3 would mean installing a decoder there. PCM
+	// costs bandwidth we are not short of.
+	elevenFormat  = "pcm_22050"
+	elevenRate    = 22050
+	elevenChannel = 1
+	elevenBits    = 16
+)
+
+// maxSpeechChars caps what we will synthesise. Answers are already bounded by
+// voiceMaxTokens, so this only catches a caller sending something absurd —
+// ElevenLabs bills per character.
+const maxSpeechChars = 2000
+
+type speakRequest struct {
+	Text string `json:"text"`
+}
+
+// Speech handles POST /voice/speech: takes answer text and returns spoken audio
+// as a WAV stream the Pi can pipe straight into aplay.
+//
+// The key lives here rather than on the Pi for the same reason Groq's does —
+// the Pi holds no secrets. Returning WAV rather than raw PCM keeps the sample
+// rate inside the stream, so changing voice or format later needs no change on
+// the device.
+func (h *Handlers) Speech(w http.ResponseWriter, r *http.Request) {
+	apiKey := os.Getenv("ELEVENLABS_API_KEY")
+	if apiKey == "" {
+		writeError(w, http.StatusServiceUnavailable, "speech not configured (set ELEVENLABS_API_KEY)")
+		return
+	}
+
+	var req speakRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		writeError(w, http.StatusBadRequest, "text is required")
+		return
+	}
+	if len(text) > maxSpeechChars {
+		text = text[:maxSpeechChars]
+	}
+
+	pcm, err := synthesize(text, apiKey)
+	if err != nil {
+		log.Printf("voice: speech synthesis failed: %v", err)
+		writeError(w, http.StatusBadGateway, "could not synthesise speech")
+		return
+	}
+
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Content-Length", fmt.Sprint(len(pcm)+44))
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(wavHeader(len(pcm), elevenRate, elevenChannel, elevenBits)); err != nil {
+		return
+	}
+	w.Write(pcm)
+}
+
+// synthesize asks ElevenLabs for the audio and returns raw PCM samples.
+func synthesize(text, apiKey string) ([]byte, error) {
+	voice := os.Getenv("ELEVENLABS_VOICE_ID")
+	if voice == "" {
+		voice = elevenDefaultVoice
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"text":     text,
+		"model_id": elevenModel,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
+	url := elevenTTSURL + voice + "?output_format=" + elevenFormat
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("xi-api-key", apiKey)
+
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("elevenlabs unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+
+	audio, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		// The body is JSON on failure and audio on success, so it is only safe
+		// to quote here.
+		return nil, fmt.Errorf("elevenlabs returned %d: %s", resp.StatusCode,
+			strings.TrimSpace(string(audio)))
+	}
+	if len(audio) == 0 {
+		return nil, fmt.Errorf("elevenlabs returned no audio")
+	}
+	return audio, nil
+}
+
+// wavHeader builds the 44-byte RIFF/WAVE header for a block of raw PCM, so the
+// player reads the sample rate off the stream instead of being told separately.
+func wavHeader(dataLen, sampleRate, channels, bits int) []byte {
+	byteRate := sampleRate * channels * bits / 8
+	blockAlign := channels * bits / 8
+
+	h := make([]byte, 44)
+	copy(h[0:], "RIFF")
+	binary.LittleEndian.PutUint32(h[4:], uint32(36+dataLen))
+	copy(h[8:], "WAVE")
+	copy(h[12:], "fmt ")
+	binary.LittleEndian.PutUint32(h[16:], 16) // PCM fmt chunk size
+	binary.LittleEndian.PutUint16(h[20:], 1)  // PCM, uncompressed
+	binary.LittleEndian.PutUint16(h[22:], uint16(channels))
+	binary.LittleEndian.PutUint32(h[24:], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(h[28:], uint32(byteRate))
+	binary.LittleEndian.PutUint16(h[32:], uint16(blockAlign))
+	binary.LittleEndian.PutUint16(h[34:], uint16(bits))
+	copy(h[36:], "data")
+	binary.LittleEndian.PutUint32(h[40:], uint32(dataLen))
+	return h
 }
 
 // Latest handles GET /voice/latest: returns the current conversation row so a

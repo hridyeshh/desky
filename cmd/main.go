@@ -66,6 +66,7 @@ func main() {
 	mux.HandleFunc("POST /voice/listening", h.Listening)
 	mux.HandleFunc("POST /voice/ask", h.Ask)
 	mux.HandleFunc("POST /voice/audio", h.Audio)
+	mux.HandleFunc("POST /voice/speech", h.Speech)
 	mux.HandleFunc("GET /voice/latest", h.Latest)
 
 	port := os.Getenv("PORT")
