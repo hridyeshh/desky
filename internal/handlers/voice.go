@@ -326,16 +326,20 @@ func cleanTranscript(s string) string {
 
 // --- Text to speech ---
 
-// Groq hosts PlayAI's TTS, so speech reuses the key Whisper already needs —
+// Groq hosts the TTS, so speech reuses the key Whisper already needs —
 // one provider, one secret. ElevenLabs was the first choice, but its free tier
 // refuses Voice Library voices over the API (402 paid_plan_required) and gates
 // PCM output too; Groq has neither restriction.
 const (
-	groqTTSURL   = "https://api.groq.com/openai/v1/audio/speech"
-	groqTTSModel = "playai-tts"
+	groqTTSURL = "https://api.groq.com/openai/v1/audio/speech"
+	// Was playai-tts until Groq decommissioned it (400 model_decommissioned).
+	// Orpheus replaces it on the same OpenAI-shaped endpoint, and like
+	// playai-tts it needs a one-time terms acceptance in the Groq console.
+	groqTTSModel = "canopylabs/orpheus-v1-english"
 	// A stock English voice. Override with GROQ_TTS_VOICE to swap it without a
-	// deploy — Groq names them like "Celeste-PlayAI", "Atlas-PlayAI".
-	groqDefaultVoice = "Fritz-PlayAI"
+	// deploy, but only from Orpheus's fixed roster — anything else is a 400:
+	// autumn, diana, hannah, austin, daniel, troy.
+	groqDefaultVoice = "daniel"
 	// Groq returns a complete WAV, header included, so this streams straight
 	// through to aplay and the Pi never needs an MP3 decoder.
 	groqTTSFormat = "wav"
