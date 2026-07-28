@@ -31,3 +31,59 @@ func TestCleanTranscript(t *testing.T) {
 		})
 	}
 }
+
+// The recording starts before the trigger fires, so the wake word is nearly
+// always the first thing Whisper hears.
+func TestStripWakeWord(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain", "hey desky what is the weather", "what is the weather"},
+		{"comma after", "Hey Desky, what is the weather?", "what is the weather?"},
+		{"split spelling", "hey desk key what time is it", "what time is it"},
+		{"no greeting", "desky how tall is everest", "how tall is everest"},
+		{"alternate greeting", "ok desky play music", "play music"},
+		{"wake word only", "hey desky", ""},
+		{"wake word only with punctuation", "Hey, Desky!", ""},
+		{"absent leaves text untouched", "what is the weather", "what is the weather"},
+		// The pattern is anchored and narrow on purpose: "key" starting a real
+		// question must survive, or we would silently truncate what was asked.
+		{"question starting with key", "key facts about mars", "key facts about mars"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripWakeWord(tt.in); got != tt.want {
+				t.Errorf("stripWakeWord(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// Whisper answers unintelligible audio with confident nonsense rather than an
+// error, so without a floor Claude answers a question nobody asked.
+func TestHasSubstance(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"empty", "", false},
+		{"single short word", "key", false},
+		{"two very short words", "uh huh", false},
+		{"real question", "what is the weather", true},
+		{"short real question", "what time", true},
+		{"long single word is still one word", "supercalifragilistic", false},
+		{"multibyte counted by rune not byte", "¿qué hora es?", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := hasSubstance(tt.in); got != tt.want {
+				t.Errorf("hasSubstance(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
+	}
+}

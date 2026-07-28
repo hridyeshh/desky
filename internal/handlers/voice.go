@@ -9,8 +9,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"desky/internal/db"
 )
@@ -198,6 +200,23 @@ func (h *Handlers) Audio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The wake word rides along in the recording; Claude should only see what
+	// was actually asked.
+	question = stripWakeWord(question)
+
+	// Heard *something*, but not enough to be a question — the wake word alone,
+	// or speech too mangled to use. "Didn't catch that" is the honest answer,
+	// and it costs nothing; guessing costs an API call and a wrong answer
+	// delivered with total confidence.
+	if !hasSubstance(question) {
+		log.Printf("voice: transcript too thin to answer: %q", question)
+		if errState, derr := h.DB.SetVoiceError(); derr == nil {
+			h.broadcastVoice(errState)
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"state": "error", "question": question})
+		return
+	}
+
 	h.answerQuestion(w, question)
 }
 
@@ -251,6 +270,45 @@ func transcribe(audio io.Reader, filename string) (string, error) {
 		return "", fmt.Errorf("groq returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	return cleanTranscript(string(raw)), nil
+}
+
+// wakeWordPrefix matches "hey desky" at the head of a transcript, allowing the
+// spellings Whisper actually produces ("desky", "desk key", "deskie").
+// Anchored and deliberately narrow: a looser pattern would eat the start of
+// real questions like "key facts about...".
+var wakeWordPrefix = regexp.MustCompile(
+	`(?i)^[\s,.!?-]*(?:hey|hi|hay|ok|okay)?[\s,.!?-]*desk\s*(?:y|ey|ie|i|key)?[\s,.!?-]*`)
+
+// Floor for what is worth an API call. A real question clears both easily;
+// "key" or "uh huh" does not.
+const (
+	minQuestionChars = 8
+	minQuestionWords = 2
+)
+
+// stripWakeWord removes a leading "hey desky" from a transcript. The recording
+// starts PREROLL_SEC before the trigger fires, so the wake word is almost
+// always the first thing Whisper hears — sending it on wastes tokens at best,
+// and when it is the only thing recognised it derails the answer entirely.
+func stripWakeWord(s string) string {
+	if m := wakeWordPrefix.FindString(s); m != "" {
+		s = s[len(m):]
+	}
+	return strings.TrimSpace(s)
+}
+
+// hasSubstance reports whether what remains looks like a question rather than
+// mangled noise. Whisper never errors on bad audio — it returns confident
+// nonsense, which Claude then answers at length on entirely the wrong topic.
+//
+// This is a floor, not a filter: it catches empty and near-empty transcripts,
+// not every garbled one. Badly mangled speech that is merely long enough still
+// gets through, and the real remedy for that is clean audio.
+func hasSubstance(s string) bool {
+	if utf8.RuneCountInString(s) < minQuestionChars {
+		return false
+	}
+	return len(strings.Fields(s)) >= minQuestionWords
 }
 
 // cleanTranscript trims the transcript and drops the handful of stock phrases
