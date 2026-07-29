@@ -67,6 +67,9 @@ func main() {
 	mux.HandleFunc("POST /voice/ask", h.Ask)
 	mux.HandleFunc("POST /voice/audio", h.Audio)
 	mux.HandleFunc("POST /voice/speech", h.Speech)
+	// The Pi reports failures the server cannot see for itself — chiefly a bulb
+	// that never answered the UDP command it was sent.
+	mux.HandleFunc("POST /voice/error", h.VoiceError)
 	mux.HandleFunc("GET /voice/latest", h.Latest)
 
 	port := os.Getenv("PORT")

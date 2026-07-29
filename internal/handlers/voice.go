@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -80,7 +81,14 @@ const voiceSystemPrompt = "You are Desky, a voice assistant on a small desk disp
 	"the key number or fact plainly and skip disclaimers about data freshness unless directly relevant. " +
 	"Only use the web_search tool when the question requires current, real-time, or recent information " +
 	"(prices, news, scores, weather, current events, or anything time-sensitive). For general knowledge, " +
-	"definitions, math, or anything in your training data, answer directly without searching."
+	"definitions, math, or anything in your training data, answer directly without searching. " +
+	"You also control one desk light through the set_light tool — on and off, brightness, its built-in " +
+	"scenes, and colour either as RGB or as a white temperature. Use it when you are being told to " +
+	"change the light, not when you are being asked something about it. That one light is the only " +
+	"device you control: you cannot reach any other light or appliance, and the tool has no other " +
+	"capabilities than those. If asked for something you cannot do, say so in one short sentence. When " +
+	"you do use the tool, a few words alongside it is plenty — \"setting the mood\", \"done\" — since " +
+	"that is what gets read aloud."
 
 // askRequest is the body for POST /voice/ask.
 type askRequest struct {
@@ -143,13 +151,28 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question string) {
 	}
 	h.broadcastVoice(v)
 
-	answer, err := askClaude(question)
+	answer, action, err := askClaude(question)
 	if err != nil {
 		log.Printf("voice: claude call failed: %v", err)
 		// Never leave state stuck on 'thinking'. 'error' shows Byte's error
 		// face; the reaper clears it back to 'idle' a few seconds later.
 		if errState, derr := h.DB.SetVoiceError(); derr == nil {
 			h.broadcastVoice(errState)
+		}
+		// A refused action has something worth saying out loud; an unreachable
+		// API does not. 200 with the error state and the line to speak is the
+		// same shape the "transcript too thin" path in Audio uses, which is what
+		// lets the Pi say it with no extra handling of its own: a non-200 is
+		// logged and dropped there, but `if answer: speak(answer)` is already
+		// unconditional.
+		var refused *actionError
+		if errors.As(err, &refused) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"question": question,
+				"answer":   refused.spoken,
+				"state":    "error",
+			})
+			return
 		}
 		writeError(w, http.StatusInternalServerError, "assistant unavailable")
 		return
@@ -162,11 +185,21 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question string) {
 	}
 	h.broadcastVoice(v)
 
-	writeJSON(w, http.StatusOK, map[string]string{
+	resp := map[string]any{
 		"question": v.Question,
 		"answer":   v.Answer,
 		"state":    v.State,
-	})
+	}
+	// Only the Pi can carry this out: the bulb answers UDP on the Pi's LAN and
+	// this server is not on it. The action rides the response body rather than
+	// the SSE hub because the hub fans out to every screen and every browser,
+	// and a command wants exactly one recipient — the device that just asked.
+	// It is deliberately not stored: it is consumed in this same request, so
+	// there is no pending-action row to reconcile and nothing to replay.
+	if action != nil {
+		resp["action"] = action
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // --- Speech to text ---
@@ -483,6 +516,306 @@ func synthesize(text, apiKey string) ([]byte, int, error) {
 	return audio, resp.StatusCode, nil
 }
 
+// --- Light control ---
+
+// The one WiZ bulb Desky can reach. The Pi executes this, not the server: the
+// bulb takes JSON over UDP on the local network and Railway is not on it.
+
+// The 32 scenes the bulb ships with, in firmware order — sceneId is a name's
+// index here plus one.
+//
+// Claude is given the names and never the numbers. It will not reliably recall
+// that Mojito is 25, but it picks "mojito" out of an enum every time, and it
+// maps "something tropical" onto that name without being told how. The numbers
+// stay here, where they can be checked.
+var lightScenes = []string{
+	"ocean", "romance", "sunset", "party", "fireplace", "cozy", "forest",
+	"pastel colors", "wake up", "bedtime", "warm white", "daylight",
+	"cool white", "night light", "focus", "relax", "true colors", "tv time",
+	"plantgrowth", "spring", "summer", "fall", "deepdive", "jungle", "mojito",
+	"club", "christmas", "halloween", "candlelight", "golden white", "pulse",
+	"steampunk",
+}
+
+// The colour-temperature range WiZ accepts, in Kelvin. Low is warm, high is
+// cool, which is the opposite of how the numbers read.
+//
+// From the protocol rather than from this bulb: if yours refuses the bottom of
+// the range it clamps internally, so the failure mode is a slightly less warm
+// white and not an error. Narrow these if that matters.
+const (
+	minTemp = 2200
+	maxTemp = 6500
+)
+
+// setPilotMethod is the only WiZ method in scope. It is a constant rather than
+// anything Claude can influence — the Pi forwards `method` blind, so this is the
+// one place it can be decided.
+const setPilotMethod = "setPilot"
+
+var lightTool = map[string]any{
+	"name": "set_light",
+	"description": "Control the desk light: switch it on or off, set its brightness, apply a scene, " +
+		"or set a colour. Use this only when the user is telling you to change the light " +
+		"(\"turn the lights off\", \"dim to 30\", \"make it cozy\", \"turn them purple\", " +
+		"\"something warmer\"). Do not use it to answer a question about lights, brightness, " +
+		"scenes or colour — answer those with words. Set at most one of scene, rgb or temp in a " +
+		"single call; brightness may accompany any of them.",
+	"input_schema": map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"on": map[string]any{
+				"type":        "boolean",
+				"description": "true to switch the light on, false to switch it off.",
+			},
+			"brightness": map[string]any{
+				"type": "integer",
+				"description": "Brightness as a percentage, 0-100. Omit it to leave the current " +
+					"brightness alone. 0 means off. May be combined with scene, rgb or temp.",
+			},
+			"scene": map[string]any{
+				"type":        "string",
+				"enum":        lightScenes,
+				"description": "A built-in lighting scene, by name.",
+			},
+			"rgb": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "integer"},
+				"minItems":    3,
+				"maxItems":    3,
+				"description": "A specific colour as [red, green, blue], each channel 0-255.",
+			},
+			"temp": map[string]any{
+				"type": "integer",
+				"description": "White colour temperature in Kelvin, 2200 (warmest) to 6500 " +
+					"(coolest). Use this for \"warmer\", \"cooler\", \"warm white\", \"daylight\".",
+			},
+		},
+		"required": []string{"on"},
+	},
+}
+
+// bulbAction is the validated command the Pi carries out, and the only part of
+// an exchange the server cannot do itself.
+//
+// Params are WiZ's own setPilot arguments, so light.py forwards them untouched
+// instead of translating a second time. Every key in there was written by this
+// file and none was copied out of Claude's tool input — that is the whole reason
+// the Pi can afford to be a dumb pass-through. Validation happens once, here, on
+// the side of the wire that can still refuse.
+type bulbAction struct {
+	// Self-describing, so an action that turns up in a log or a bug report
+	// needs no surrounding context to read.
+	Action string         `json:"action"`
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
+}
+
+// setLightInput is Claude's tool input. Pointers where absence is meaningful:
+// "no brightness given" and "brightness 0" are opposite instructions, and a
+// plain int cannot tell them apart.
+type setLightInput struct {
+	On         *bool  `json:"on"`
+	Brightness *int   `json:"brightness"`
+	Scene      string `json:"scene"`
+	RGB        []int  `json:"rgb"`
+	Temp       *int   `json:"temp"`
+}
+
+// actionError is a tool call that was understood and then refused: an unknown
+// scene, a channel outside 0-255, two colour modes at once.
+//
+// It is a distinct type because it is a distinct outcome. A dead API leaves
+// nothing worth saying out loud, but a refused action does — the exchange got
+// far enough to know exactly what went wrong, and saying so is more use than
+// Byte's error face on its own.
+type actionError struct {
+	spoken string
+	err    error
+}
+
+func (e *actionError) Error() string { return e.err.Error() }
+
+// refuse builds an actionError: what to say aloud, and what to write in the log.
+func refuse(spoken, format string, args ...any) *actionError {
+	return &actionError{spoken: spoken, err: fmt.Errorf(format, args...)}
+}
+
+// sceneID maps a scene name to its firmware id, or 0 if there is no such scene.
+// Case and surrounding space are forgiven: the enum constrains Claude but does
+// not bind it, and "Cozy" comes back for a listing of "cozy" often enough to be
+// worth one ToLower.
+func sceneID(name string) int {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for i, s := range lightScenes {
+		if s == name {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// parseBulbAction validates Claude's set_light call and builds the setPilot
+// params from it.
+//
+// Model output is checked here like any other untrusted input: it is usually
+// right and occasionally 150. Values on a bounded scale clamp, because "too big"
+// has exactly one sane reading; values with no sane reading are refused, and a
+// refusal keeps the packet off the network rather than guessing at hardware.
+func parseBulbAction(raw json.RawMessage) (*bulbAction, error) {
+	const vague = "I didn't catch which setting you wanted."
+
+	var in setLightInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, refuse(vague, "set_light input not valid JSON: %w", err)
+	}
+	if in.On == nil {
+		return nil, refuse(vague, `set_light called without "on"`)
+	}
+
+	// sceneId, rgb and temp all set the bulb's colour mode, and the firmware has
+	// no defined behaviour for two of them at once. Refusing beats picking one:
+	// a silent preference means the light does one thing while Desky announces
+	// the other, and that is a worse bug than a retry.
+	modes := 0
+	for _, set := range []bool{in.Scene != "", in.RGB != nil, in.Temp != nil} {
+		if set {
+			modes++
+		}
+	}
+	if modes > 1 {
+		return nil, refuse("I wasn't sure which colour to use.",
+			"set_light got more than one of scene/rgb/temp: scene=%q rgb=%v temp=%v",
+			in.Scene, in.RGB, in.Temp)
+	}
+
+	state := *in.On
+	params := map[string]any{}
+
+	// Brightness is handled on its own because it composes with every colour
+	// mode — WiZ takes dimming alongside sceneId, rgb or temp quite happily.
+	if in.Brightness != nil {
+		switch b := *in.Brightness; {
+		case b < 0:
+			// No reading of a negative percentage is safe to guess at.
+			return nil, refuse(vague, "set_light brightness %d is negative", b)
+		case b == 0:
+			// "Dim it to zero" is how people say "off".
+			state = false
+		case b > 100:
+			params["dimming"] = 100
+		default:
+			params["dimming"] = b
+		}
+	}
+
+	switch {
+	case in.Scene != "":
+		id := sceneID(in.Scene)
+		if id == 0 {
+			return nil, refuse("I don't know that scene.", "set_light got unknown scene %q", in.Scene)
+		}
+		params["sceneId"] = id
+
+	case in.RGB != nil:
+		if len(in.RGB) != 3 {
+			return nil, refuse("I couldn't work out that colour.",
+				"set_light rgb needs 3 channels, got %d", len(in.RGB))
+		}
+		for i, c := range in.RGB {
+			if c < 0 || c > 255 {
+				return nil, refuse("I couldn't work out that colour.",
+					"set_light rgb channel %d is %d, outside 0-255", i, c)
+			}
+		}
+		params["r"], params["g"], params["b"] = in.RGB[0], in.RGB[1], in.RGB[2]
+
+	case in.Temp != nil:
+		t := *in.Temp
+		if t < minTemp {
+			t = minTemp
+		}
+		if t > maxTemp {
+			t = maxTemp
+		}
+		params["temp"] = t
+	}
+
+	// Off is off. A colour or a brightness sent alongside it would only decide
+	// how the bulb looks the next time somebody switches it on, which is not
+	// what "lights off" asked for.
+	if !state {
+		params = map[string]any{}
+	}
+	params["state"] = state
+
+	return &bulbAction{Action: "bulb", Method: setPilotMethod, Params: params}, nil
+}
+
+// capitalize uppercases the first letter. Every scene name is ASCII, so indexing
+// by byte is safe here.
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+// confirmBulb is the spoken reply for an action Claude performed without saying
+// anything. A tool_use turn often carries no text block at all, and the Pi
+// speaks whatever lands in `answer` — an empty one changes the light in silence,
+// which reads as a failure to whoever asked.
+//
+// Read back off the built params rather than the tool input, so what Desky says
+// is what the bulb was actually told, clamps included.
+func confirmBulb(a *bulbAction) string {
+	p := a.Params
+	if on, _ := p["state"].(bool); !on {
+		return "Lights off."
+	}
+	// A scene or a colour is what someone actually asked for, so it leads. The
+	// brightness that came with it is a detail nobody needs read back.
+	switch {
+	case p["sceneId"] != nil:
+		if id, _ := p["sceneId"].(int); id >= 1 && id <= len(lightScenes) {
+			return capitalize(lightScenes[id-1]) + " scene on."
+		}
+	case p["r"] != nil:
+		return "Colour set."
+	case p["temp"] != nil:
+		t, _ := p["temp"].(int)
+		switch {
+		case t <= 3000:
+			return "Warm white on."
+		case t >= 5000:
+			return "Cool white on."
+		}
+		return "White light on."
+	}
+	if d, ok := p["dimming"].(int); ok {
+		return fmt.Sprintf("Brightness set to %d percent.", d)
+	}
+	// Bare "on" restores whatever the bulb last had, so there is nothing more
+	// specific to say than that it is on.
+	return "Lights on."
+}
+
+// VoiceError handles POST /voice/error: lets the Pi report a failure that only
+// the Pi can see.
+//
+// The server drives every other state transition, but it cannot know whether
+// the UDP packet reached the bulb — it is not on that network. Without this the
+// screen would keep showing the answered face for a command that never landed.
+func (h *Handlers) VoiceError(w http.ResponseWriter, r *http.Request) {
+	v, err := h.DB.SetVoiceError()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not set error state")
+		return
+	}
+	h.broadcastVoice(v)
+	writeJSON(w, http.StatusOK, map[string]string{"state": v.State})
+}
+
 // Latest handles GET /voice/latest: returns the current conversation row so a
 // fresh client can sync without waiting for an SSE event.
 func (h *Handlers) Latest(w http.ResponseWriter, r *http.Request) {
@@ -527,22 +860,31 @@ type anthropicResponse struct {
 	} `json:"error"`
 }
 
-// contentBlock covers the block types we care about: "text" for the answer and
-// "server_tool_use" / "web_search_tool_result" for detecting an actual search.
+// contentBlock covers the block types we care about: "text" for the answer,
+// "server_tool_use" / "web_search_tool_result" for detecting an actual search,
+// and "tool_use" for a set_light call, whose arguments arrive in Input.
 type contentBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-	Name string `json:"name"`
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
 }
 
 // askClaude sends the question to the Anthropic Messages API with the web
-// search tool enabled and returns the concatenated text answer. It follows
-// pause_turn continuations so a web search that hits the server-tool loop limit
-// still resolves to a final answer.
-func askClaude(question string) (string, error) {
+// search and set_light tools enabled, and returns the concatenated text answer
+// plus a light action when Claude decided the question was really a command. It
+// follows pause_turn continuations so a web search that hits the server-tool
+// loop limit still resolves to a final answer.
+//
+// Intent classification lives here rather than in a cheap pass of its own: a
+// separate classifier would spend a round trip on every ordinary question to
+// serve the rare command, while the tool schema rides along in a request that
+// was already being made. It also gets the number extraction for free —
+// "dim to about a third" is not a regex.
+func askClaude(question string) (string, *bulbAction, error) {
 	apiKey := os.Getenv("ANTHROPIC_API_KEY")
 	if apiKey == "" {
-		return "", fmt.Errorf("ANTHROPIC_API_KEY not configured")
+		return "", nil, fmt.Errorf("ANTHROPIC_API_KEY not configured")
 	}
 
 	messages := []map[string]any{
@@ -575,15 +917,19 @@ func askClaude(question string) (string, error) {
 				// model calls the tool itself and we resume the pause_turn.
 				{"type": "web_search_20260209", "name": "web_search",
 					"allowed_callers": []string{"direct"}},
+				// A plain client-side tool, unlike web_search above: Claude
+				// hands us the arguments and the Pi runs it, so there is no
+				// allowed_callers restriction to work around.
+				lightTool,
 			},
 		})
 		if err != nil {
-			return "", fmt.Errorf("marshal request: %w", err)
+			return "", nil, fmt.Errorf("marshal request: %w", err)
 		}
 
 		httpReq, err := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", bytes.NewReader(body))
 		if err != nil {
-			return "", fmt.Errorf("build request: %w", err)
+			return "", nil, fmt.Errorf("build request: %w", err)
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("x-api-key", apiKey)
@@ -591,20 +937,20 @@ func askClaude(question string) (string, error) {
 
 		resp, err := client.Do(httpReq)
 		if err != nil {
-			return "", fmt.Errorf("anthropic unreachable: %w", err)
+			return "", nil, fmt.Errorf("anthropic unreachable: %w", err)
 		}
 		respBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 
 		var parsed anthropicResponse
 		if err := json.Unmarshal(respBody, &parsed); err != nil {
-			return "", fmt.Errorf("parse response (status %d): %w", resp.StatusCode, err)
+			return "", nil, fmt.Errorf("parse response (status %d): %w", resp.StatusCode, err)
 		}
 		if resp.StatusCode != http.StatusOK {
 			if parsed.Error != nil {
-				return "", fmt.Errorf("anthropic error (%d): %s", resp.StatusCode, parsed.Error.Message)
+				return "", nil, fmt.Errorf("anthropic error (%d): %s", resp.StatusCode, parsed.Error.Message)
 			}
-			return "", fmt.Errorf("anthropic returned %d", resp.StatusCode)
+			return "", nil, fmt.Errorf("anthropic returned %d", resp.StatusCode)
 		}
 
 		inputTokens += parsed.Usage.InputTokens
@@ -612,7 +958,7 @@ func askClaude(question string) (string, error) {
 
 		var blocks []contentBlock
 		if err := json.Unmarshal(parsed.Content, &blocks); err != nil {
-			return "", fmt.Errorf("parse content blocks: %w", err)
+			return "", nil, fmt.Errorf("parse content blocks: %w", err)
 		}
 		for _, b := range blocks {
 			if b.Type == "web_search_tool_result" || (b.Type == "server_tool_use" && b.Name == "web_search") {
@@ -629,6 +975,22 @@ func askClaude(question string) (string, error) {
 			continue
 		}
 
+		// A set_light call ends the exchange here rather than continuing the
+		// loop. web_search runs on Anthropic's side and pauses the turn waiting
+		// for itself; set_light runs on the Pi, a whole network away, so there is
+		// no tool_result to send back and nothing another turn could add. We take
+		// the arguments and go.
+		var action *bulbAction
+		for _, b := range blocks {
+			if b.Type == "tool_use" && b.Name == "set_light" {
+				a, perr := parseBulbAction(b.Input)
+				if perr != nil {
+					return "", nil, perr
+				}
+				action = a
+			}
+		}
+
 		var sb strings.Builder
 		for _, b := range blocks {
 			if b.Type == "text" {
@@ -636,13 +998,25 @@ func askClaude(question string) (string, error) {
 			}
 		}
 		answer := strings.TrimSpace(sb.String())
-		if answer == "" {
-			return "", fmt.Errorf("empty answer from claude")
+		if answer == "" && action != nil {
+			// Claude often says nothing at all alongside a tool call, and the Pi
+			// speaks whatever lands in `answer`. Templating beats a second API
+			// round trip for a sentence this predictable.
+			answer = confirmBulb(action)
 		}
-		log.Printf("voice usage | model: %s | question: %s | search_used: %t | input_tokens: %d | output_tokens: %d",
-			model, question, searchUsed, inputTokens, outputTokens)
-		return answer, nil
+		if answer == "" {
+			return "", nil, fmt.Errorf("empty answer from claude")
+		}
+		// The params, not just whether there were any: this is the line you read
+		// when the light did the wrong thing, and "true" would not say what.
+		actionLog := "none"
+		if action != nil {
+			actionLog = fmt.Sprintf("%v", action.Params)
+		}
+		log.Printf("voice usage | model: %s | question: %s | search_used: %t | action: %s | input_tokens: %d | output_tokens: %d",
+			model, question, searchUsed, actionLog, inputTokens, outputTokens)
+		return answer, action, nil
 	}
 
-	return "", fmt.Errorf("claude did not finish after pause_turn continuations")
+	return "", nil, fmt.Errorf("claude did not finish after pause_turn continuations")
 }
