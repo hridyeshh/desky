@@ -17,9 +17,41 @@ import (
 	"desky/internal/db"
 )
 
-// voiceModel is the Claude model backing "Hey Desky". No other Claude usage
-// exists in this codebase, so this is the single source of truth.
-const voiceModel = "claude-sonnet-4-6"
+// The two Claude models backing "Hey Desky". No other Claude usage exists in
+// this codebase, so this is the single source of truth.
+//
+// Haiku is the default because the questions a desk display actually gets are
+// mostly recall — a definition, a date, a conversion — and it answers those as
+// well as Sonnet for a fraction of the cost and latency, which is audible when
+// the answer is also being read aloud. pickModel escalates the rest.
+const (
+	voiceModelFast  = "claude-haiku-4-5-20251001"
+	voiceModelSmart = "claude-sonnet-4-6"
+)
+
+// Questions whose answer changes with the clock. These need a web search, and a
+// search turn is exactly where the cheap model is a false economy: it has to
+// pick the query, read the results and summarise, and a wrong query wastes the
+// whole round trip.
+//
+// Bare years match too ("who won in 2019"): a dated question is answered from
+// the training set, but which side of the cutoff it falls on is not something
+// this regex can know, so it escalates.
+var voiceTimeSensitive = regexp.MustCompile(`(?i)\b(today|tonight|tomorrow|yesterday|now|currently|current|latest|recent|recently|news|headline|price|prices|cost|stock|stocks|market|score|scores|standings|weather|forecast|temperature|rain|traffic|open|closed|release[ds]?|launch(ed|ing)?|update[ds]?|version|who won|winner|live|this (week|month|year|morning|evening)|last (week|month|year|night)|20[2-9]\d)\b`)
+
+// Questions that need reasoning rather than recall: a comparison, a
+// justification, arithmetic, or advice weighing more than one thing.
+var voiceNeedsThinking = regexp.MustCompile(`(?i)(\bwhy\b|\bhow (do|does|did|can|could|would|should|might)\b|\bexplain\b|\bcompare\b|\bcomparison\b|\bdifference between\b|\bversus\b|\bvs\.?|\bpros and cons\b|\btrade-?offs?\b|\bshould i\b|\bwhich (is|one) (is )?(better|best|faster|cheaper|safer)\b|\bcalculate\b|\bsolve\b|\bconvert\b|\bhow many\b|\bhow much\b|\bstep by step\b|\bwhat if\b|\bwrite\b|\bplan\b)`)
+
+// pickModel routes a question to the cheapest model that can answer it well.
+// Deliberately biased toward Haiku: an unmatched question is plain recall,
+// which is the case Haiku exists for.
+func pickModel(question string) string {
+	if voiceTimeSensitive.MatchString(question) || voiceNeedsThinking.MatchString(question) {
+		return voiceModelSmart
+	}
+	return voiceModelFast
+}
 
 // How long each transient state lingers before the reaper flips it back to
 // 'idle' and the screen reverts to its normally configured widget. An answer
@@ -517,6 +549,9 @@ func askClaude(question string) (string, error) {
 		{"role": "user", "content": question},
 	}
 	client := &http.Client{Timeout: 60 * time.Second}
+	// Fixed for the whole exchange, continuations included: switching models
+	// mid-turn would re-send an assistant turn the new model never produced.
+	model := pickModel(question)
 
 	// Usage is accumulated across pause_turn continuations so the log line
 	// reflects the whole request, not just the final leg.
@@ -527,7 +562,7 @@ func askClaude(question string) (string, error) {
 	// the model finishes. Bounded so a misbehaving loop can't hang the request.
 	for i := 0; i < 5; i++ {
 		body, err := json.Marshal(map[string]any{
-			"model":      voiceModel,
+			"model":      model,
 			"max_tokens": voiceMaxTokens,
 			"system":     voiceSystemPrompt,
 			"messages":   messages,
@@ -597,8 +632,8 @@ func askClaude(question string) (string, error) {
 		if answer == "" {
 			return "", fmt.Errorf("empty answer from claude")
 		}
-		log.Printf("voice usage | question: %s | search_used: %t | input_tokens: %d | output_tokens: %d",
-			question, searchUsed, inputTokens, outputTokens)
+		log.Printf("voice usage | model: %s | question: %s | search_used: %t | input_tokens: %d | output_tokens: %d",
+			model, question, searchUsed, inputTokens, outputTokens)
 		return answer, nil
 	}
 
