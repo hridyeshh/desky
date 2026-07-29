@@ -567,7 +567,14 @@ func askClaude(question string) (string, error) {
 			"system":     voiceSystemPrompt,
 			"messages":   messages,
 			"tools": []map[string]any{
-				{"type": "web_search_20260209", "name": "web_search"},
+				// allowed_callers is not optional here. Left unset, web_search
+				// defaults to permitting programmatic callers, and Haiku 4.5 does
+				// not support programmatic tool calling at all — every Haiku
+				// request 400s before it starts ("does not support programmatic
+				// tool calling"). "direct" is what this code actually uses: the
+				// model calls the tool itself and we resume the pause_turn.
+				{"type": "web_search_20260209", "name": "web_search",
+					"allowed_callers": []string{"direct"}},
 			},
 		})
 		if err != nil {
