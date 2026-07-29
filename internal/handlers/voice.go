@@ -379,9 +379,17 @@ func (h *Handlers) Speech(w http.ResponseWriter, r *http.Request) {
 		text = text[:maxSpeechChars]
 	}
 
-	audio, err := synthesize(text, apiKey)
+	audio, status, err := synthesize(text, apiKey)
 	if err != nil {
 		log.Printf("voice: speech synthesis failed: %v", err)
+		// Pass a rate limit through as itself. Groq's free tier allows only
+		// ~3600 TTS tokens a day, so running dry is an ordinary Tuesday, not a
+		// breakage — and collapsing it into 502 makes the Pi's journal read
+		// identically to a decommissioned model or a bad key.
+		if status == http.StatusTooManyRequests {
+			writeError(w, http.StatusTooManyRequests, "speech rate limited (daily quota)")
+			return
+		}
 		writeError(w, http.StatusBadGateway, "could not synthesise speech")
 		return
 	}
@@ -392,8 +400,10 @@ func (h *Handlers) Speech(w http.ResponseWriter, r *http.Request) {
 	w.Write(audio)
 }
 
-// synthesize asks Groq for the spoken audio and returns a complete WAV.
-func synthesize(text, apiKey string) ([]byte, error) {
+// synthesize asks Groq for the spoken audio and returns a complete WAV, plus
+// the upstream HTTP status so the caller can tell a quota from a real fault.
+// The status is 0 when the request never got an answer at all.
+func synthesize(text, apiKey string) ([]byte, int, error) {
 	voice := os.Getenv("GROQ_TTS_VOICE")
 	if voice == "" {
 		voice = groqDefaultVoice
@@ -406,12 +416,12 @@ func synthesize(text, apiKey string) ([]byte, error) {
 		"response_format": groqTTSFormat,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("marshal request: %w", err)
+		return nil, 0, fmt.Errorf("marshal request: %w", err)
 	}
 
 	req, err := http.NewRequest(http.MethodPost, groqTTSURL, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, 0, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
@@ -419,25 +429,26 @@ func synthesize(text, apiKey string) ([]byte, error) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("groq unreachable: %w", err)
+		return nil, 0, fmt.Errorf("groq unreachable: %w", err)
 	}
 	defer resp.Body.Close()
 
 	audio, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, resp.StatusCode, fmt.Errorf("read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		// The body is JSON on failure and audio on success, so it is only safe
-		// to quote here. A "terms acceptance" error means playai-tts has not
-		// been accepted yet on console.groq.com — the message carries the link.
-		return nil, fmt.Errorf("groq tts returned %d: %s", resp.StatusCode,
+		// to quote here. A "terms acceptance" error means the model has not been
+		// accepted yet on console.groq.com — the message carries the link, and a
+		// 429 carries how long until the daily quota resets.
+		return nil, resp.StatusCode, fmt.Errorf("groq tts returned %d: %s", resp.StatusCode,
 			strings.TrimSpace(string(audio)))
 	}
 	if len(audio) == 0 {
-		return nil, fmt.Errorf("groq tts returned no audio")
+		return nil, resp.StatusCode, fmt.Errorf("groq tts returned no audio")
 	}
-	return audio, nil
+	return audio, resp.StatusCode, nil
 }
 
 // Latest handles GET /voice/latest: returns the current conversation row so a
