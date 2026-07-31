@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -88,7 +89,23 @@ const voiceSystemPrompt = "You are Desky, a voice assistant on a small desk disp
 	"device you control: you cannot reach any other light or appliance, and the tool has no other " +
 	"capabilities than those. If asked for something you cannot do, say so in one short sentence. When " +
 	"you do use the tool, a few words alongside it is plenty — \"setting the mood\", \"done\" — since " +
-	"that is what gets read aloud."
+	"that is what gets read aloud. A request only about how bright the light should be sets brightness " +
+	"and nothing else; scene is only ever one of the scenes the tool lists, never a mood word that is " +
+	"not one of them. " +
+	"You can also set an alarm on the display through the set_alarm tool. Use it when you are asked to " +
+	"be woken or reminded at a time — \"wake me at seven\", \"set an alarm for half six\", \"remind me " +
+	"in twenty minutes\". The tool takes a 24-hour clock time and nothing relative, so work the actual " +
+	"time out yourself from the current time given below: \"in twenty minutes\" at 14:05 is 14:25. An " +
+	"alarm with no days listed rings once and then switches itself off, which is what a one-off request " +
+	"wants; list days only when repetition was actually asked for, and read \"every weekday\" as Monday " +
+	"through Friday. You cannot list, change or cancel alarms — only set them — so say so in one short " +
+	"sentence if asked for any of that. " +
+	"Reminders are a separate tool, set_reminder, for being told something once at a time — \"remind me " +
+	"to take the washing out in forty-five minutes\". The difference from an alarm is what happens when " +
+	"it goes off: an alarm rings until somebody stops it, a reminder speaks its message once and " +
+	"clears. Waking someone, or anything repeating, is an alarm; everything else you are asked to be " +
+	"reminded of is a reminder. Give set_reminder the number of minutes from now whenever the request " +
+	"was relative, and a clock time only when one was actually named."
 
 // askRequest is the body for POST /voice/ask.
 type askRequest struct {
@@ -151,7 +168,7 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question string) {
 	}
 	h.broadcastVoice(v)
 
-	answer, action, err := askClaude(question)
+	answer, action, item, err := askClaude(question)
 	if err != nil {
 		log.Printf("voice: claude call failed: %v", err)
 		// Never leave state stuck on 'thinking'. 'error' shows Byte's error
@@ -176,6 +193,36 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question string) {
 		}
 		writeError(w, http.StatusInternalServerError, "assistant unavailable")
 		return
+	}
+
+	// An alarm or reminder is stored here rather than inside askClaude, which has
+	// no database handle: that function parses and validates, this one writes.
+	// The spoken confirmation is read back off the stored row, so what Desky says
+	// is what was actually saved.
+	if item != nil {
+		stored, ierr := h.storeItem(item)
+		if ierr != nil {
+			log.Printf("voice: could not store %s: %v", item.Kind, ierr)
+			if errState, derr := h.DB.SetVoiceError(); derr == nil {
+				h.broadcastVoice(errState)
+			}
+			// Same shape as a refused action: 200 with the error state and a line
+			// worth saying, because "your alarm is not set" is exactly the kind of
+			// failure that must not be silent.
+			spoken := "I couldn't save that alarm."
+			if item.Kind == kindReminder {
+				spoken = "I couldn't save that reminder."
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"question": question,
+				"answer":   spoken,
+				"state":    "error",
+			})
+			return
+		}
+		if answer == "" {
+			answer = confirmItem(stored)
+		}
 	}
 
 	v, err = h.DB.SetVoiceAnswered(answer)
@@ -560,7 +607,11 @@ var lightTool = map[string]any{
 		"(\"turn the lights off\", \"dim to 30\", \"make it cozy\", \"turn them purple\", " +
 		"\"something warmer\"). Do not use it to answer a question about lights, brightness, " +
 		"scenes or colour — answer those with words. Set at most one of scene, rgb or temp in a " +
-		"single call; brightness may accompany any of them.",
+		"single call; brightness may accompany any of them. " +
+		"Choosing between brightness and scene: when the request is only about how bright or dim the " +
+		"light should be (\"dim the lights\", \"make it darker\", \"turn it down\", \"brighter\"), set " +
+		"brightness alone and leave scene, rgb and temp out entirely. Reach for scene only when the " +
+		"request names one of the listed scenes or plainly means one of them.",
 	"input_schema": map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -571,12 +622,22 @@ var lightTool = map[string]any{
 			"brightness": map[string]any{
 				"type": "integer",
 				"description": "Brightness as a percentage, 0-100. Omit it to leave the current " +
-					"brightness alone. 0 means off. May be combined with scene, rgb or temp.",
+					"brightness alone. 0 means off. May be combined with scene, rgb or temp. " +
+					"Nothing can read the light's current level, so a relative request becomes a " +
+					"fixed target: \"as dim as possible\" 10, \"dim\"/\"darker\"/\"turn it down\" " +
+					"30, \"a bit dimmer\" 50, \"a bit brighter\" 70, \"brighter\"/\"turn it up\" " +
+					"90, \"as bright as possible\"/\"full brightness\" 100.",
 			},
 			"scene": map[string]any{
-				"type":        "string",
-				"enum":        lightScenes,
-				"description": "A built-in lighting scene, by name.",
+				"type": "string",
+				"enum": lightScenes,
+				"description": "A built-in lighting scene, by name, chosen from this list. Map the " +
+					"user's words onto the closest listed scene when the meaning is clear — " +
+					"\"movie night\" is tv time, \"something tropical\" is mojito, \"for reading\" " +
+					"is focus. Never put a word here that is not on the list: if a mood word has no " +
+					"match (\"dusky\", \"moody\", \"chill\"), leave scene out entirely and express " +
+					"it with brightness or temp instead. One unlisted value fails the whole command " +
+					"and the light does not change at all.",
 			},
 			"rgb": map[string]any{
 				"type":        "array",
@@ -800,6 +861,321 @@ func confirmBulb(a *bulbAction) string {
 	return "Lights on."
 }
 
+// --- Alarms ---
+
+// The weekday names Claude may use, in time.Weekday order so an index here is
+// already the bit position in the stored mask.
+var alarmDayNames = []string{
+	"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+}
+
+// Masks worth naming when reading an alarm back aloud.
+const (
+	weekdaysMask = 0b0111110 // Mon-Fri
+	weekendMask  = 0b1000001 // Sun + Sat
+	everyDayMask = 0b1111111
+)
+
+// alarmLabelMax caps the label. It is read aloud and drawn on a 240px panel, so
+// a model that decides to be descriptive is trimmed rather than allowed to
+// produce a sentence neither one can show.
+const alarmLabelMax = 40
+
+var alarmTool = map[string]any{
+	"name": "set_alarm",
+	"description": "Set an alarm on the desk display. Use this when the user asks to be woken or " +
+		"reminded at a particular time (\"wake me up at 7am\", \"set an alarm for half six\", " +
+		"\"remind me in 20 minutes to check the oven\"). Do not use it to answer a question about " +
+		"alarms, or when asked to list, change or cancel one — none of those are possible, so say so " +
+		"in words instead. The time is an absolute 24-hour clock time that you work out yourself " +
+		"from the current time: nothing relative reaches this tool.",
+	"input_schema": map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"time": map[string]any{
+				"type": "string",
+				"description": "The time to ring, as 24-hour HH:MM — \"07:00\", \"18:30\". Convert " +
+					"whatever was said into this: \"7am\" is 07:00, \"half six\" in the evening is " +
+					"18:30, and a relative request is added to the current time given in the system " +
+					"prompt (\"in 20 minutes\" at 14:05 is 14:25). Never put a relative phrase here. " +
+					"A time that has already passed today is understood as tomorrow, so do not " +
+					"advance it yourself.",
+			},
+			"days": map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": "string", "enum": alarmDayNames},
+				"description": "Which days it repeats on. Leave it out entirely for a one-off alarm " +
+					"— that is the common case, and it covers every \"in N minutes\" request. " +
+					"\"Every weekday\" is monday through friday; \"every day\" is all seven.",
+			},
+			"label": map[string]any{
+				"type": "string",
+				"description": "A few words naming what the alarm is for (\"wake up\", \"check the " +
+					"oven\"), shown on the display and read aloud when it rings. Omit it if the " +
+					"request did not say.",
+			},
+		},
+		"required": []string{"time"},
+	},
+}
+
+// setAlarmInput is Claude's tool input, before any of it is trusted.
+type setAlarmInput struct {
+	Time  string   `json:"time"`
+	Days  []string `json:"days"`
+	Label string   `json:"label"`
+}
+
+// scheduledSpec is a validated set_alarm or set_reminder call: a rule, not yet
+// a row. Days is the 7-bit mask the database stores, 0 meaning one-off — which
+// is every reminder.
+type scheduledSpec struct {
+	Kind   string
+	Hour   int
+	Minute int
+	Days   int
+	Label  string
+}
+
+// clockTime matches the 24-hour time the tool asks for. Seconds are tolerated
+// because a model that has been told "HH:MM" still occasionally writes a full
+// ISO-looking time, and rejecting "07:00:00" would fail a request that was
+// perfectly clear.
+var clockTime = regexp.MustCompile(`^(\d{1,2}):(\d{2})(?::\d{2})?$`)
+
+// parseAlarm validates Claude's set_alarm call.
+//
+// Same posture as parseBulbAction: model output is untrusted input, and the
+// half of this that must not be wrong — which day a rule lands on — is not here
+// at all. It lives in nextOccurrence, on the far side of a validated mask.
+func parseAlarm(raw json.RawMessage) (*scheduledSpec, error) {
+	const vague = "I didn't catch what time."
+
+	var in setAlarmInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, refuse(vague, "set_alarm input not valid JSON: %w", err)
+	}
+
+	m := clockTime.FindStringSubmatch(strings.TrimSpace(in.Time))
+	if m == nil {
+		return nil, refuse(vague, "set_alarm time %q is not HH:MM", in.Time)
+	}
+	// The regex has already proved both groups are digits, so neither Atoi can
+	// fail and only the ranges are left to check.
+	hour, _ := strconv.Atoi(m[1])
+	minute, _ := strconv.Atoi(m[2])
+
+	spec := &scheduledSpec{Kind: kindAlarm, Hour: hour, Minute: minute}
+	for _, d := range in.Days {
+		d = strings.ToLower(strings.TrimSpace(d))
+		i := -1
+		for j, name := range alarmDayNames {
+			// Abbreviations too: the enum constrains Claude without binding it,
+			// and "mon" for "monday" is not worth failing an alarm over.
+			if name == d || (len(d) == 3 && strings.HasPrefix(name, d)) {
+				i = j
+				break
+			}
+		}
+		if i < 0 {
+			return nil, refuse("I didn't catch which days.", "set_alarm got unknown day %q", d)
+		}
+		spec.Days |= 1 << uint(i)
+	}
+
+	// Ranges are checked here as well as in the HTTP handler because this path
+	// does not go through it: a tool call reaches storeAlarm directly.
+	if err := validAlarm(spec.Hour, spec.Minute, spec.Days); err != nil {
+		return nil, refuse(vague, "set_alarm: %v", err)
+	}
+
+	spec.Label = strings.TrimSpace(in.Label)
+	if len(spec.Label) > alarmLabelMax {
+		spec.Label = strings.TrimSpace(spec.Label[:alarmLabelMax])
+	}
+	return spec, nil
+}
+
+// spokenTime renders a 24-hour time the way someone would say it.
+func spokenTime(hour, minute int) string {
+	suffix := "AM"
+	if hour >= 12 {
+		suffix = "PM"
+	}
+	h := hour % 12
+	if h == 0 {
+		h = 12
+	}
+	if minute == 0 {
+		return fmt.Sprintf("%d %s", h, suffix)
+	}
+	return fmt.Sprintf("%d:%02d %s", h, minute, suffix)
+}
+
+// spokenDays renders a weekday mask, or "" for a one-off alarm.
+func spokenDays(mask int) string {
+	switch mask {
+	case 0:
+		return ""
+	case everyDayMask:
+		return " every day"
+	case weekdaysMask:
+		return " on weekdays"
+	case weekendMask:
+		return " at weekends"
+	}
+	var names []string
+	for i, name := range alarmDayNames {
+		if mask&(1<<uint(i)) != 0 {
+			names = append(names, capitalize(name))
+		}
+	}
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return " on " + names[0]
+	}
+	return " on " + strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+}
+
+// confirmItem is the spoken reply for an alarm or reminder Claude set without
+// saying anything, for the same reason confirmBulb exists: a tool_use turn often
+// carries no text block at all, and the Pi speaks whatever lands in `answer`.
+//
+// Read off the stored row rather than the tool input, so what Desky says is what
+// was actually saved.
+func confirmItem(s db.ScheduledItem) string {
+	if s.Kind == kindReminder {
+		// Reminders read back the text, because the text is the whole point and
+		// getting it wrong is the failure people notice. The time comes second.
+		out := "I'll remind you"
+		if s.Label != "" {
+			out += " to " + s.Label
+		}
+		return out + " at " + spokenTime(s.Hour, s.Minute) + "."
+	}
+	out := "Alarm set for " + spokenTime(s.Hour, s.Minute) + spokenDays(s.Days)
+	if s.Label != "" {
+		out += ", " + s.Label
+	}
+	return out + "."
+}
+
+// Bounds on a relative reminder. A minute is the shortest thing worth storing
+// rather than just answering, and a week is where "remind me" stops being a
+// reminder and starts being a calendar this display does not have.
+const (
+	minReminderMinutes = 1
+	maxReminderMinutes = 7 * 24 * 60
+)
+
+var reminderTool = map[string]any{
+	"name": "set_reminder",
+	"description": "Set a one-off reminder that speaks a short message at a given time. Use this when " +
+		"the user asks to be reminded of something (\"remind me to take the washing out in 45 " +
+		"minutes\", \"remind me to call mum at 6\"). A reminder speaks once and clears itself; it does " +
+		"not ring and cannot be snoozed, so use set_alarm instead when the point is to wake someone or " +
+		"to repeat on a schedule. Do not use this to answer a question about reminders, and note you " +
+		"cannot list, change or cancel them.",
+	"input_schema": map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"text": map[string]any{
+				"type": "string",
+				"description": "What to be reminded of, as a short phrase that completes \"remind you " +
+					"to ...\" — \"take the washing out\", \"call mum\". Not a sentence, no leading " +
+					"\"remind me to\", since this is both spoken aloud and drawn on a small screen.",
+			},
+			"in_minutes": map[string]any{
+				"type": "integer",
+				"description": "How many minutes from now, for a relative request: \"in 45 minutes\" is " +
+					"45, \"in an hour and a half\" is 90, \"in two days\" is 2880. Prefer this over " +
+					"`time` whenever the request was relative — it is exact, whereas a clock time " +
+					"loses which day was meant. Use one of in_minutes or time, never both.",
+			},
+			"time": map[string]any{
+				"type": "string",
+				"description": "A 24-hour clock time, HH:MM, for a request that named one (\"at 6\", " +
+					"\"at half past two\"). A time that has already passed today is understood as " +
+					"tomorrow. Use one of in_minutes or time, never both.",
+			},
+		},
+		"required": []string{"text"},
+	},
+}
+
+// setReminderInput is Claude's tool input, before any of it is trusted.
+type setReminderInput struct {
+	Text      string `json:"text"`
+	InMinutes *int   `json:"in_minutes"`
+	Time      string `json:"time"`
+}
+
+// parseReminder validates Claude's set_reminder call and resolves it to a clock
+// time.
+//
+// A relative offset is resolved here, against the server's clock, rather than
+// asked of Claude as an HH:MM. Going through a clock time throws the date away:
+// "in twenty hours" would come back as a time of day, and nextOccurrence would
+// then land it on whichever day that reading comes round next — usually the
+// wrong one. Adding minutes to now cannot make that mistake.
+func parseReminder(raw json.RawMessage, now time.Time) (*scheduledSpec, error) {
+	const vague = "I didn't catch when."
+
+	var in setReminderInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, refuse(vague, "set_reminder input not valid JSON: %w", err)
+	}
+
+	text := strings.TrimSpace(in.Text)
+	if text == "" {
+		// A reminder with no text is a noise at a time. The whole content of the
+		// feature is the sentence it says.
+		return nil, refuse("I didn't catch what to remind you about.",
+			"set_reminder called with empty text")
+	}
+	if len(text) > alarmLabelMax {
+		text = strings.TrimSpace(text[:alarmLabelMax])
+	}
+
+	hasTime := strings.TrimSpace(in.Time) != ""
+	switch {
+	case in.InMinutes == nil && !hasTime:
+		return nil, refuse(vague, "set_reminder called with neither in_minutes nor time")
+	case in.InMinutes != nil && hasTime:
+		// Both set means the two disagree or duplicate; either way guessing which
+		// one was meant lands the reminder at a time nobody asked for.
+		return nil, refuse(vague, "set_reminder got both in_minutes (%d) and time (%q)",
+			*in.InMinutes, in.Time)
+	}
+
+	spec := &scheduledSpec{Kind: kindReminder, Label: text}
+
+	if in.InMinutes != nil {
+		m := *in.InMinutes
+		if m < minReminderMinutes || m > maxReminderMinutes {
+			return nil, refuse("That's too far off for a reminder.",
+				"set_reminder in_minutes %d outside %d-%d", m, minReminderMinutes, maxReminderMinutes)
+		}
+		at := now.In(istLocation).Add(time.Duration(m) * time.Minute)
+		spec.Hour, spec.Minute = at.Hour(), at.Minute()
+		return spec, nil
+	}
+
+	m := clockTime.FindStringSubmatch(strings.TrimSpace(in.Time))
+	if m == nil {
+		return nil, refuse(vague, "set_reminder time %q is not HH:MM", in.Time)
+	}
+	hour, _ := strconv.Atoi(m[1])
+	minute, _ := strconv.Atoi(m[2])
+	if err := validAlarm(hour, minute, 0); err != nil {
+		return nil, refuse(vague, "set_reminder: %v", err)
+	}
+	spec.Hour, spec.Minute = hour, minute
+	return spec, nil
+}
+
 // VoiceError handles POST /voice/error: lets the Pi report a failure that only
 // the Pi can see.
 //
@@ -881,11 +1257,18 @@ type contentBlock struct {
 // serve the rare command, while the tool schema rides along in a request that
 // was already being made. It also gets the number extraction for free —
 // "dim to about a third" is not a regex.
-func askClaude(question string) (string, *bulbAction, error) {
+func askClaude(question string) (string, *bulbAction, *scheduledSpec, error) {
 	apiKey := os.Getenv("ANTHROPIC_API_KEY")
 	if apiKey == "" {
-		return "", nil, fmt.Errorf("ANTHROPIC_API_KEY not configured")
+		return "", nil, nil, fmt.Errorf("ANTHROPIC_API_KEY not configured")
 	}
+
+	// Claude has no clock, and set_alarm needs one: "in twenty minutes" cannot be
+	// resolved without knowing what time it is now. Appended per request rather
+	// than baked into the const for the obvious reason, and it improves ordinary
+	// answers too — "what time is it" no longer needs a web search.
+	system := voiceSystemPrompt + " The current time is " +
+		time.Now().In(istLocation).Format("Monday 2 January 2006, 15:04") + " IST."
 
 	messages := []map[string]any{
 		{"role": "user", "content": question},
@@ -906,7 +1289,7 @@ func askClaude(question string) (string, *bulbAction, error) {
 		body, err := json.Marshal(map[string]any{
 			"model":      model,
 			"max_tokens": voiceMaxTokens,
-			"system":     voiceSystemPrompt,
+			"system":     system,
 			"messages":   messages,
 			"tools": []map[string]any{
 				// allowed_callers is not optional here. Left unset, web_search
@@ -917,19 +1300,21 @@ func askClaude(question string) (string, *bulbAction, error) {
 				// model calls the tool itself and we resume the pause_turn.
 				{"type": "web_search_20260209", "name": "web_search",
 					"allowed_callers": []string{"direct"}},
-				// A plain client-side tool, unlike web_search above: Claude
-				// hands us the arguments and the Pi runs it, so there is no
+				// Plain client-side tools, unlike web_search above: Claude hands
+				// us the arguments and we act on them ourselves, so there is no
 				// allowed_callers restriction to work around.
 				lightTool,
+				alarmTool,
+				reminderTool,
 			},
 		})
 		if err != nil {
-			return "", nil, fmt.Errorf("marshal request: %w", err)
+			return "", nil, nil, fmt.Errorf("marshal request: %w", err)
 		}
 
 		httpReq, err := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", bytes.NewReader(body))
 		if err != nil {
-			return "", nil, fmt.Errorf("build request: %w", err)
+			return "", nil, nil, fmt.Errorf("build request: %w", err)
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("x-api-key", apiKey)
@@ -937,20 +1322,20 @@ func askClaude(question string) (string, *bulbAction, error) {
 
 		resp, err := client.Do(httpReq)
 		if err != nil {
-			return "", nil, fmt.Errorf("anthropic unreachable: %w", err)
+			return "", nil, nil, fmt.Errorf("anthropic unreachable: %w", err)
 		}
 		respBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 
 		var parsed anthropicResponse
 		if err := json.Unmarshal(respBody, &parsed); err != nil {
-			return "", nil, fmt.Errorf("parse response (status %d): %w", resp.StatusCode, err)
+			return "", nil, nil, fmt.Errorf("parse response (status %d): %w", resp.StatusCode, err)
 		}
 		if resp.StatusCode != http.StatusOK {
 			if parsed.Error != nil {
-				return "", nil, fmt.Errorf("anthropic error (%d): %s", resp.StatusCode, parsed.Error.Message)
+				return "", nil, nil, fmt.Errorf("anthropic error (%d): %s", resp.StatusCode, parsed.Error.Message)
 			}
-			return "", nil, fmt.Errorf("anthropic returned %d", resp.StatusCode)
+			return "", nil, nil, fmt.Errorf("anthropic returned %d", resp.StatusCode)
 		}
 
 		inputTokens += parsed.Usage.InputTokens
@@ -958,7 +1343,7 @@ func askClaude(question string) (string, *bulbAction, error) {
 
 		var blocks []contentBlock
 		if err := json.Unmarshal(parsed.Content, &blocks); err != nil {
-			return "", nil, fmt.Errorf("parse content blocks: %w", err)
+			return "", nil, nil, fmt.Errorf("parse content blocks: %w", err)
 		}
 		for _, b := range blocks {
 			if b.Type == "web_search_tool_result" || (b.Type == "server_tool_use" && b.Name == "web_search") {
@@ -975,19 +1360,41 @@ func askClaude(question string) (string, *bulbAction, error) {
 			continue
 		}
 
-		// A set_light call ends the exchange here rather than continuing the
-		// loop. web_search runs on Anthropic's side and pauses the turn waiting
-		// for itself; set_light runs on the Pi, a whole network away, so there is
-		// no tool_result to send back and nothing another turn could add. We take
-		// the arguments and go.
+		// A client-side tool call ends the exchange here rather than continuing
+		// the loop. web_search runs on Anthropic's side and pauses the turn
+		// waiting for itself; these two do not — set_light runs on the Pi, a
+		// whole network away, and set_alarm is written to the database by the
+		// caller — so there is no tool_result to send back and nothing another
+		// turn could add. We take the arguments and go.
 		var action *bulbAction
+		var item *scheduledSpec
 		for _, b := range blocks {
-			if b.Type == "tool_use" && b.Name == "set_light" {
+			if b.Type != "tool_use" {
+				continue
+			}
+			switch b.Name {
+			case "set_light":
 				a, perr := parseBulbAction(b.Input)
 				if perr != nil {
-					return "", nil, perr
+					return "", nil, nil, perr
 				}
 				action = a
+			case "set_alarm":
+				s, perr := parseAlarm(b.Input)
+				if perr != nil {
+					return "", nil, nil, perr
+				}
+				item = s
+			case "set_reminder":
+				// Resolved against the clock now rather than at store time: this
+				// is the instant the user meant by "in forty-five minutes", and
+				// anything later would quietly drift by however long the rest of
+				// the exchange takes.
+				s, perr := parseReminder(b.Input, time.Now())
+				if perr != nil {
+					return "", nil, nil, perr
+				}
+				item = s
 			}
 		}
 
@@ -1004,8 +1411,11 @@ func askClaude(question string) (string, *bulbAction, error) {
 			// round trip for a sentence this predictable.
 			answer = confirmBulb(action)
 		}
-		if answer == "" {
-			return "", nil, fmt.Errorf("empty answer from claude")
+		// A scheduled item's confirmation is not built here: it reads back the
+		// stored row, which only the caller can see. An empty answer alongside one
+		// is expected and gets filled in there.
+		if answer == "" && item == nil {
+			return "", nil, nil, fmt.Errorf("empty answer from claude")
 		}
 		// The params, not just whether there were any: this is the line you read
 		// when the light did the wrong thing, and "true" would not say what.
@@ -1013,10 +1423,14 @@ func askClaude(question string) (string, *bulbAction, error) {
 		if action != nil {
 			actionLog = fmt.Sprintf("%v", action.Params)
 		}
+		if item != nil {
+			actionLog += fmt.Sprintf(" %s{%02d:%02d days:%07b label:%q}",
+				item.Kind, item.Hour, item.Minute, item.Days, item.Label)
+		}
 		log.Printf("voice usage | model: %s | question: %s | search_used: %t | action: %s | input_tokens: %d | output_tokens: %d",
 			model, question, searchUsed, actionLog, inputTokens, outputTokens)
-		return answer, action, nil
+		return answer, action, item, nil
 	}
 
-	return "", nil, fmt.Errorf("claude did not finish after pause_turn continuations")
+	return "", nil, nil, fmt.Errorf("claude did not finish after pause_turn continuations")
 }

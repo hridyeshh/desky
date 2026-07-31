@@ -141,6 +141,234 @@ func (d *DB) Migrate() error {
 		return fmt.Errorf("seed voice_conversation: %w", err)
 	}
 
+	// Things that happen later: alarms and reminders. The first multi-row table
+	// here — every other one holds a single row because it describes one device,
+	// but there is no reason to own only one alarm.
+	//
+	// One table with a kind rather than two, because the two share everything
+	// that is hard: when to fire, how the Pi hears about it, and what stops it
+	// firing twice. They differ only in what happens at the moment they go off,
+	// and that is a branch on the Pi, not a schema.
+	//
+	// hour/minute/days is the rule the phone edits; next_at is the instant it
+	// resolves to. Both are stored because different readers ask for different
+	// ones: the app renders the rule, and the Pi — which fires from its own clock
+	// so that a dead network at 07:00 costs nothing — is pushed the instant.
+	// Keeping next_at here rather than deriving it per request is also what keeps
+	// weekday arithmetic in Go alone, instead of a second copy in Python that
+	// could disagree.
+	//
+	// A reminder is a row with days = 0 and kind = 'reminder': one-shot was
+	// already expressible, so it needed no column of its own. label carries the
+	// text either way — an alarm's name and a reminder's message are the same
+	// field doing the same job, drawn on the panel and read aloud.
+	if _, err := d.conn.Exec(`
+		CREATE TABLE IF NOT EXISTS scheduled_items (
+			id           SERIAL PRIMARY KEY,
+			kind         TEXT NOT NULL DEFAULT 'alarm',
+			hour         SMALLINT NOT NULL,
+			minute       SMALLINT NOT NULL,
+			days         SMALLINT NOT NULL DEFAULT 0,
+			label        TEXT NOT NULL DEFAULT '',
+			enabled      BOOLEAN NOT NULL DEFAULT TRUE,
+			next_at      TIMESTAMPTZ NOT NULL,
+			fired_at     TIMESTAMPTZ,
+			dismissed_at TIMESTAMPTZ,
+			created_at   TIMESTAMPTZ DEFAULT NOW()
+		)
+	`); err != nil {
+		return fmt.Errorf("create scheduled_items table: %w", err)
+	}
+
+	return nil
+}
+
+// ScheduledItem is one thing that happens later: an alarm or a reminder.
+//
+// Kind is 'alarm' or 'reminder'. It changes nothing about how the row is stored
+// or when it fires — only what the Pi does at the moment it does.
+//
+// Days is a 7-bit weekday mask, bit 0 = Sunday, matching time.Weekday() so no
+// mapping layer is needed anywhere. 0 means it fires once and then disables
+// itself, which is every reminder and a one-off alarm.
+//
+// Label is the text: an alarm's name and a reminder's message. Both are drawn
+// on the panel and read aloud, so they are one field.
+//
+// NextAt is Unix seconds rather than a time.Time because its consumer over the
+// wire is the Pi, which compares it against its own clock. Ringing is derived in
+// SQL, not stored: an alarm is ringing when it has fired, has not been
+// dismissed, and has not yet run past the cap. A reminder is never ringing —
+// nothing about it waits to be answered.
+type ScheduledItem struct {
+	ID      int    `json:"id"`
+	Kind    string `json:"kind"`
+	Hour    int    `json:"hour"`
+	Minute  int    `json:"minute"`
+	Days    int    `json:"days"`
+	Label   string `json:"label"`
+	Enabled bool   `json:"enabled"`
+	NextAt  int64  `json:"next_at"`
+	Ringing bool   `json:"ringing"`
+}
+
+// scheduledColumns is the shared SELECT list. capSecs bounds how long a fired
+// alarm still counts as ringing, so a Pi that vanished mid-ring cannot leave a
+// row claiming to ring forever.
+//
+// The kind test in the ringing expression is what keeps a reminder out of that
+// state structurally rather than by convention: a reminder sets fired_at like
+// anything else, and without the test it would read as ringing for ten minutes
+// afterwards and put the phone into an overlay nothing can dismiss.
+const scheduledColumns = `
+	id, kind, hour, minute, days, label, enabled,
+	EXTRACT(EPOCH FROM next_at)::BIGINT,
+	(kind = 'alarm' AND fired_at IS NOT NULL AND dismissed_at IS NULL
+	 AND fired_at > NOW() - make_interval(secs => $1)) `
+
+func scanItems(rows *sql.Rows) ([]ScheduledItem, error) {
+	defer rows.Close()
+	// Non-nil empty slice: this marshals to [] rather than null, and the Pi's
+	// CONFIG.update() would otherwise land a None where a list is expected.
+	out := []ScheduledItem{}
+	for rows.Next() {
+		var s ScheduledItem
+		if err := rows.Scan(&s.ID, &s.Kind, &s.Hour, &s.Minute, &s.Days, &s.Label,
+			&s.Enabled, &s.NextAt, &s.Ringing); err != nil {
+			return nil, fmt.Errorf("scan scheduled item: %w", err)
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// ListScheduled returns every alarm and reminder, soonest first.
+func (d *DB) ListScheduled(capSecs int) ([]ScheduledItem, error) {
+	rows, err := d.conn.Query(`SELECT`+scheduledColumns+`FROM scheduled_items ORDER BY next_at`, capSecs)
+	if err != nil {
+		return nil, fmt.Errorf("list scheduled: %w", err)
+	}
+	return scanItems(rows)
+}
+
+// GetItem returns one scheduled item by id.
+func (d *DB) GetItem(id, capSecs int) (ScheduledItem, error) {
+	rows, err := d.conn.Query(`SELECT`+scheduledColumns+`FROM scheduled_items WHERE id = $2`, capSecs, id)
+	if err != nil {
+		return ScheduledItem{}, fmt.Errorf("get scheduled item: %w", err)
+	}
+	list, err := scanItems(rows)
+	if err != nil {
+		return ScheduledItem{}, err
+	}
+	if len(list) == 0 {
+		return ScheduledItem{}, sql.ErrNoRows
+	}
+	return list[0], nil
+}
+
+// CreateItem inserts an alarm or reminder. nextAt is computed by the caller,
+// which is the side that knows the display's timezone.
+func (d *DB) CreateItem(kind string, hour, minute, days int, label string, nextAt time.Time) (int, error) {
+	var id int
+	err := d.conn.QueryRow(
+		`INSERT INTO scheduled_items (kind, hour, minute, days, label, next_at)
+		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+		kind, hour, minute, days, label, nextAt,
+	).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("create scheduled item: %w", err)
+	}
+	return id, nil
+}
+
+// UpdateItem applies partial updates; nil fields are left alone. Any edit
+// re-arms the item — fired_at and dismissed_at are cleared, so an edited alarm
+// never keeps the ringing state of its previous self.
+func (d *DB) UpdateItem(id int, hour, minute, days *int, label *string, enabled *bool, nextAt time.Time) error {
+	res, err := d.conn.Exec(`
+		UPDATE scheduled_items SET
+			hour         = COALESCE($2, hour),
+			minute       = COALESCE($3, minute),
+			days         = COALESCE($4, days),
+			label        = COALESCE($5, label),
+			enabled      = COALESCE($6, enabled),
+			next_at      = $7,
+			fired_at     = NULL,
+			dismissed_at = NULL
+		WHERE id = $1
+	`, id, hour, minute, days, label, enabled, nextAt)
+	if err != nil {
+		return fmt.Errorf("update scheduled item: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// DeleteItem removes an alarm or reminder.
+func (d *DB) DeleteItem(id int) error {
+	res, err := d.conn.Exec(`DELETE FROM scheduled_items WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("delete scheduled item: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// MarkFired records that the Pi fired this item and advances it: a one-off
+// alarm or a reminder disables itself, a recurring alarm re-arms at the next
+// matching weekday, which the caller has already computed.
+//
+// The fired_at guard makes this idempotent. The Pi fires from its own clock and
+// retries this POST, so the same item can arrive twice; without the guard the
+// second call would advance an already-advanced alarm by another whole week.
+// Reports whether this call was the one that took it.
+func (d *DB) MarkFired(id int, nextAt time.Time, recurring bool) (bool, error) {
+	res, err := d.conn.Exec(`
+		UPDATE scheduled_items SET
+			fired_at     = NOW(),
+			dismissed_at = NULL,
+			enabled      = CASE WHEN $3 THEN enabled ELSE FALSE END,
+			next_at      = $2
+		WHERE id = $1 AND fired_at IS NULL
+	`, id, nextAt, recurring)
+	if err != nil {
+		return false, fmt.Errorf("mark scheduled item fired: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// DismissItem stops a ringing alarm. Safe on one that is not ringing, and on a
+// reminder, which never rings and so has nothing to stop.
+func (d *DB) DismissItem(id int) error {
+	res, err := d.conn.Exec(`UPDATE scheduled_items SET dismissed_at = NOW() WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("dismiss scheduled item: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// SnoozeItem stops the current ring and re-arms at nextAt. Clearing fired_at is
+// what lets it ring again: MarkFired only takes a row whose fired_at is NULL.
+func (d *DB) SnoozeItem(id int, nextAt time.Time) error {
+	res, err := d.conn.Exec(`
+		UPDATE scheduled_items SET next_at = $2, fired_at = NULL, dismissed_at = NULL, enabled = TRUE
+		WHERE id = $1
+	`, id, nextAt)
+	if err != nil {
+		return fmt.Errorf("snooze scheduled item: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
 	return nil
 }
 

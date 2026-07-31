@@ -55,6 +55,18 @@ func main() {
 	// Countdown timer
 	mux.HandleFunc("POST /api/timer", h.SetTimer)
 
+	// Alarms and reminders. The Pi fires these from its own clock against the
+	// list pushed to it over SSE, so nothing here runs on a schedule — /fired is
+	// the Pi reporting after the fact, and /dismiss and /snooze are the phone or
+	// the desk encoder reaching back the other way.
+	mux.HandleFunc("GET /scheduled", h.ListScheduled)
+	mux.HandleFunc("POST /scheduled", h.CreateScheduled)
+	mux.HandleFunc("PUT /scheduled/{id}", h.UpdateScheduled)
+	mux.HandleFunc("DELETE /scheduled/{id}", h.DeleteScheduled)
+	mux.HandleFunc("POST /scheduled/{id}/fired", h.ScheduledFired)
+	mux.HandleFunc("POST /scheduled/{id}/dismiss", h.DismissScheduled)
+	mux.HandleFunc("POST /scheduled/{id}/snooze", h.SnoozeScheduled)
+
 	// Heartbeat / connectivity
 	mux.HandleFunc("POST /api/heartbeat", h.Heartbeat)
 	mux.HandleFunc("GET /api/status", h.Status)

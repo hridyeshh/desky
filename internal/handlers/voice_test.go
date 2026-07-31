@@ -3,9 +3,127 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
+
+	"desky/internal/db"
 )
+
+// Live testing turned up "dim the lights" coming back as an invented scene name
+// ("dusky", off a mis-transcribed wake word) rather than as a brightness. The
+// three tests below sit at increasing distance from that bug: the first pins the
+// shape a brightness-only call must have, the second guards the prompt text that
+// steers Claude towards it, and only the third — which needs a real API call —
+// can actually observe the routing decision that broke.
+
+// A brightness-only request must not carry a colour mode. Nothing in
+// parseBulbAction would add one, which is the point: this fails loudly if some
+// later change starts defaulting a scene or a temperature in.
+func TestBrightnessOnlyStaysBrightnessOnly(t *testing.T) {
+	a, err := parseBulbAction(json.RawMessage(`{"on":true,"brightness":30}`))
+	if err != nil {
+		t.Fatalf("parseBulbAction: %v", err)
+	}
+	if got, ok := a.Params["dimming"].(int); !ok || got != 30 {
+		t.Errorf("dimming = %v, want 30", a.Params["dimming"])
+	}
+	for _, k := range []string{"sceneId", "r", "g", "b", "temp"} {
+		if _, present := a.Params[k]; present {
+			t.Errorf("brightness-only call leaked %q into params: %v", k, a.Params)
+		}
+	}
+}
+
+// The routing rules live in prompt text, which no amount of Go can verify is
+// *effective* — but it can verify the text is still there. Trimming the tool
+// description is a silent regression otherwise: nothing fails, Claude just
+// starts guessing again.
+func TestLightToolExplainsBrightnessVsScene(t *testing.T) {
+	desc, _ := lightTool["description"].(string)
+	for _, want := range []string{
+		"brightness alone",
+		"leave scene, rgb and temp out entirely",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("set_light description no longer says %q", want)
+		}
+	}
+
+	props, _ := lightTool["input_schema"].(map[string]any)["properties"].(map[string]any)
+
+	scene, _ := props["scene"].(map[string]any)["description"].(string)
+	// The rule that the reported bug actually needed: an unrecognised mood word
+	// must not be passed off as a scene.
+	if !strings.Contains(scene, "Never put a word here that is not on the list") {
+		t.Error("scene description lost its anti-invention rule")
+	}
+	// Semantic mapping onto a listed name has to stay allowed, or "movie night"
+	// stops working while we are busy forbidding "dusky".
+	if !strings.Contains(scene, "closest listed scene") {
+		t.Error("scene description lost permission to map meaning onto a listed name")
+	}
+
+	brightness, _ := props["brightness"].(map[string]any)["description"].(string)
+	// Without the ladder a relative request has no magnitude to land on, which is
+	// how "dim the lights" ends up looking for a scene instead.
+	for _, want := range []string{"relative request becomes a", "30", "90"} {
+		if !strings.Contains(brightness, want) {
+			t.Errorf("brightness description no longer mentions %q", want)
+		}
+	}
+}
+
+// The only test here that could have caught the reported bug, because the
+// decision it checks happens inside Claude and not in this package. Costs real
+// tokens, so it is off unless switched on deliberately:
+//
+//	DESKY_LIVE_TEST=1 go test -run TestLiveToolRouting -v ./internal/handlers/
+func TestLiveToolRouting(t *testing.T) {
+	if os.Getenv("DESKY_LIVE_TEST") == "" || os.Getenv("ANTHROPIC_API_KEY") == "" {
+		t.Skip("set DESKY_LIVE_TEST=1 and ANTHROPIC_API_KEY to run (costs real tokens)")
+	}
+
+	tests := []struct {
+		name    string
+		ask     string
+		wantKey string
+		banKey  string
+	}{
+		{"bare dim", "dim the lights", "dimming", "sceneId"},
+		{"bare brighten", "make it brighter", "dimming", "sceneId"},
+		{"darker", "make it darker in here", "dimming", "sceneId"},
+		// The transcript that actually failed. An unrecognised mood word sitting
+		// next to a brightness request must not become a scene.
+		{"unrecognised mood word", "stay dusky, dim the lights", "dimming", "sceneId"},
+		// Forbidding invention must not break scenes that were working.
+		{"named scene still routes", "make it cozy", "sceneId", "dimming"},
+		{"scene by meaning", "set it up for movie night", "sceneId", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, action, _, err := askClaude(tt.ask)
+			if err != nil {
+				t.Fatalf("askClaude(%q): %v", tt.ask, err)
+			}
+			if action == nil {
+				t.Fatalf("askClaude(%q) produced no action at all", tt.ask)
+			}
+			if _, ok := action.Params[tt.wantKey]; !ok {
+				t.Errorf("%q: want %s in params, got %v", tt.ask, tt.wantKey, action.Params)
+			}
+			if tt.banKey != "" {
+				if _, ok := action.Params[tt.banKey]; ok {
+					t.Errorf("%q: %s should be absent, got %v", tt.ask, tt.banKey, action.Params)
+				}
+			}
+		})
+	}
+}
 
 // Claude's tool input reaches hardware, so it is validated like any other
 // untrusted input. A wrong number here does not return a wrong answer — it sends
@@ -350,5 +468,388 @@ func TestHasSubstance(t *testing.T) {
 				t.Errorf("hasSubstance(%q) = %v, want %v", tt.in, got, tt.want)
 			}
 		})
+	}
+}
+
+// --- Alarms ---
+
+// The split that matters for alarms: Claude turns language into a clock time,
+// and Go turns a clock time into a date. These test the second half, because it
+// is the half that must never be wrong — an alarm on the wrong day is worse than
+// no alarm, and unlike a misheard question nobody finds out until it is too late.
+
+func TestParseAlarm(t *testing.T) {
+	tests := []struct {
+		name         string
+		in           string
+		hour, minute int
+		days         int
+		label        string
+	}{
+		{"plain morning", `{"time":"07:00"}`, 7, 0, 0, ""},
+		{"single digit hour", `{"time":"7:00"}`, 7, 0, 0, ""},
+		{"seconds tolerated", `{"time":"07:00:00"}`, 7, 0, 0, ""},
+		{"evening", `{"time":"18:30"}`, 18, 30, 0, ""},
+		{"midnight", `{"time":"00:00"}`, 0, 0, 0, ""},
+		{"last minute of the day", `{"time":"23:59"}`, 23, 59, 0, ""},
+		{"label kept", `{"time":"07:00","label":"wake up"}`, 7, 0, 0, "wake up"},
+		{"label trimmed", `{"time":"07:00","label":"  wake up  "}`, 7, 0, 0, "wake up"},
+		// Bit 0 is Sunday, matching time.Weekday(), so Monday is bit 1 = 2.
+		{"one day", `{"time":"07:00","days":["monday"]}`, 7, 0, 0b0000010, ""},
+		{"weekdays", `{"time":"07:00","days":["monday","tuesday","wednesday","thursday","friday"]}`,
+			7, 0, weekdaysMask, ""},
+		{"every day", `{"time":"07:00","days":["sunday","monday","tuesday","wednesday","thursday","friday","saturday"]}`,
+			7, 0, everyDayMask, ""},
+		{"weekend", `{"time":"09:00","days":["saturday","sunday"]}`, 9, 0, weekendMask, ""},
+		// The enum constrains Claude without binding it; these turn up anyway.
+		{"abbreviations", `{"time":"07:00","days":["mon","wed","fri"]}`, 7, 0, 0b0101010, ""},
+		{"mixed case", `{"time":"07:00","days":["Monday"," TUESDAY "]}`, 7, 0, 0b0000110, ""},
+		{"empty days is one-off", `{"time":"07:00","days":[]}`, 7, 0, 0, ""},
+		{"duplicate days set one bit", `{"time":"07:00","days":["monday","monday"]}`, 7, 0, 0b0000010, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseAlarm(json.RawMessage(tt.in))
+			if err != nil {
+				t.Fatalf("parseAlarm(%s): %v", tt.in, err)
+			}
+			if got.Hour != tt.hour || got.Minute != tt.minute {
+				t.Errorf("time = %02d:%02d, want %02d:%02d", got.Hour, got.Minute, tt.hour, tt.minute)
+			}
+			if got.Days != tt.days {
+				t.Errorf("days = %07b, want %07b", got.Days, tt.days)
+			}
+			if got.Label != tt.label {
+				t.Errorf("label = %q, want %q", got.Label, tt.label)
+			}
+		})
+	}
+}
+
+// A refused alarm has to say something out loud. Silence here means the user
+// believes an alarm is set when it is not, which is the one failure this feature
+// cannot have.
+func TestParseAlarmRefusals(t *testing.T) {
+	for _, in := range []string{
+		`{}`,                       // no time at all
+		`{"time":""}`,              // empty
+		`{"time":"7am"}`,           // relative/spoken, not HH:MM
+		`{"time":"in 20 minutes"}`, // the thing the prompt forbids
+		`{"time":"7"}`,             // no minutes
+		`{"time":"24:00"}`,         // hour out of range
+		`{"time":"07:60"}`,         // minute out of range
+		`{"time":"-1:00"}`,         // not digits
+		`{"time":"07:00","days":["funday"]}`,
+		`{"time":"07:00","days":["mo"]}`, // too short to be an abbreviation
+		`not json`,
+	} {
+		t.Run(in, func(t *testing.T) {
+			_, err := parseAlarm(json.RawMessage(in))
+			if err == nil {
+				t.Fatalf("parseAlarm(%s) was accepted", in)
+			}
+			var refused *actionError
+			if !errors.As(err, &refused) {
+				t.Fatalf("parseAlarm(%s) returned %T, want *actionError", in, err)
+			}
+			if refused.spoken == "" {
+				t.Errorf("parseAlarm(%s) refused with nothing to say aloud", in)
+			}
+		})
+	}
+}
+
+// The calendar arithmetic. Every case is anchored to a fixed instant, because a
+// test that asks "is this in the future" passes at 3pm and fails at midnight.
+func TestNextOccurrence(t *testing.T) {
+	at := func(s string) time.Time {
+		ts, err := time.ParseInLocation("2006-01-02 15:04", s, istLocation)
+		if err != nil {
+			t.Fatalf("bad fixture %q: %v", s, err)
+		}
+		return ts
+	}
+
+	tests := []struct {
+		name         string
+		hour, minute int
+		days         int
+		from         string
+		want         string
+	}{
+		// 2026-07-30 is a Thursday.
+		{"later today", 7, 0, 0, "2026-07-30 05:00", "2026-07-30 07:00"},
+		// The rollforward that makes "wake me at 7" work when said at bedtime.
+		{"already past, so tomorrow", 7, 0, 0, "2026-07-30 23:00", "2026-07-31 07:00"},
+		// Exactly now does not count: an alarm must ring strictly in the future,
+		// or firing one would immediately re-arm it to the same instant.
+		{"exactly now rolls forward", 7, 0, 0, "2026-07-30 07:00", "2026-07-31 07:00"},
+		{"one second past", 7, 0, 0, "2026-07-30 07:01", "2026-07-31 07:00"},
+		{"crosses month end", 7, 0, 0, "2026-07-31 23:00", "2026-08-01 07:00"},
+		{"crosses year end", 7, 0, 0, "2026-12-31 23:00", "2027-01-01 07:00"},
+
+		// Weekday masks. Thursday 30 July -> Friday is the next weekday.
+		{"weekdays from thursday morning", 7, 0, weekdaysMask, "2026-07-30 05:00", "2026-07-30 07:00"},
+		{"weekdays from thursday night", 7, 0, weekdaysMask, "2026-07-30 23:00", "2026-07-31 07:00"},
+		// Friday night skips the weekend entirely — the case a naive +1 day gets
+		// wrong, and the reason this arithmetic lives in one place.
+		{"weekdays from friday night skips to monday", 7, 0, weekdaysMask, "2026-07-31 23:00", "2026-08-03 07:00"},
+		{"weekend from friday", 9, 0, weekendMask, "2026-07-31 23:00", "2026-08-01 09:00"},
+		// A single weekday, asked for on that same weekday but too late: a full
+		// week out, which is why the search runs to eight days and not seven.
+		{"same weekday, too late, is next week", 7, 0, 0b0000010, "2026-08-03 23:00", "2026-08-10 07:00"},
+		{"every day behaves like one-off timing", 7, 0, everyDayMask, "2026-07-30 23:00", "2026-07-31 07:00"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := nextOccurrence(tt.hour, tt.minute, tt.days, at(tt.from))
+			if want := at(tt.want); !got.Equal(want) {
+				t.Errorf("nextOccurrence(%02d:%02d, %07b, %s) = %s, want %s",
+					tt.hour, tt.minute, tt.days, tt.from,
+					got.Format("2006-01-02 15:04 Mon"), want.Format("2006-01-02 15:04 Mon"))
+			}
+		})
+	}
+}
+
+// nextOccurrence must always return an instant in the future, for every minute
+// of the day and every mask. A rule that resolves to the past would fire the
+// moment the Pi saw it and then keep firing.
+func TestNextOccurrenceIsAlwaysFuture(t *testing.T) {
+	from := time.Date(2026, 7, 30, 23, 59, 0, 0, istLocation)
+	for days := 0; days <= maxDaysMask; days++ {
+		for hour := 0; hour < 24; hour++ {
+			for _, minute := range []int{0, 30, 59} {
+				got := nextOccurrence(hour, minute, days, from)
+				if !got.After(from) {
+					t.Fatalf("nextOccurrence(%02d:%02d, %07b) = %s, not after %s",
+						hour, minute, days, got, from)
+				}
+				if got.Hour() != hour || got.Minute() != minute {
+					t.Fatalf("nextOccurrence(%02d:%02d, %07b) landed on %s",
+						hour, minute, days, got.Format("15:04"))
+				}
+			}
+		}
+	}
+}
+
+// What gets read aloud. This is the only confirmation the user gets that the
+// alarm they asked for is the alarm that was stored.
+func TestConfirmAlarm(t *testing.T) {
+	tests := []struct {
+		alarm db.ScheduledItem
+		want  string
+	}{
+		{db.ScheduledItem{Hour: 7, Minute: 0}, "Alarm set for 7 AM."},
+		{db.ScheduledItem{Hour: 7, Minute: 30}, "Alarm set for 7:30 AM."},
+		{db.ScheduledItem{Hour: 0, Minute: 0}, "Alarm set for 12 AM."},
+		{db.ScheduledItem{Hour: 12, Minute: 0}, "Alarm set for 12 PM."},
+		{db.ScheduledItem{Hour: 13, Minute: 5}, "Alarm set for 1:05 PM."},
+		{db.ScheduledItem{Hour: 23, Minute: 59}, "Alarm set for 11:59 PM."},
+		{db.ScheduledItem{Hour: 7, Minute: 0, Days: weekdaysMask}, "Alarm set for 7 AM on weekdays."},
+		{db.ScheduledItem{Hour: 9, Minute: 0, Days: weekendMask}, "Alarm set for 9 AM at weekends."},
+		{db.ScheduledItem{Hour: 7, Minute: 0, Days: everyDayMask}, "Alarm set for 7 AM every day."},
+		{db.ScheduledItem{Hour: 7, Minute: 0, Days: 0b0000010}, "Alarm set for 7 AM on Monday."},
+		{db.ScheduledItem{Hour: 7, Minute: 0, Days: 0b0101010}, "Alarm set for 7 AM on Monday, Wednesday and Friday."},
+		{db.ScheduledItem{Hour: 7, Minute: 0, Label: "wake up"}, "Alarm set for 7 AM, wake up."},
+		{db.ScheduledItem{Hour: 7, Minute: 0, Days: weekdaysMask, Label: "gym"},
+			"Alarm set for 7 AM on weekdays, gym."},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			if got := confirmItem(tt.alarm); got != tt.want {
+				t.Errorf("confirmItem = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Prompt text again, same reasoning as TestLightToolExplainsBrightnessVsScene:
+// Go cannot check that the wording works, only that it is still there. The rule
+// it guards is the one the whole design rests on — Claude does the language, Go
+// does the calendar — and losing it means relative phrases start arriving in a
+// field that only parses HH:MM.
+func TestAlarmToolDescribesAbsoluteTime(t *testing.T) {
+	props, _ := alarmTool["input_schema"].(map[string]any)["properties"].(map[string]any)
+
+	tm, _ := props["time"].(map[string]any)["description"].(string)
+	for _, want := range []string{
+		"24-hour HH:MM",
+		"Never put a relative phrase here",
+		"already passed today is understood as tomorrow",
+	} {
+		if !strings.Contains(tm, want) {
+			t.Errorf("set_alarm time description no longer says %q", want)
+		}
+	}
+
+	days, _ := props["days"].(map[string]any)["description"].(string)
+	if !strings.Contains(days, "one-off") {
+		t.Error("set_alarm days description lost the one-off default")
+	}
+
+	// required must stay time-only: an alarm with no days is the common case, and
+	// requiring them would make every "wake me at 7" a repeating alarm.
+	req, _ := alarmTool["input_schema"].(map[string]any)["required"].([]string)
+	if !reflect.DeepEqual(req, []string{"time"}) {
+		t.Errorf("set_alarm required = %v, want [time]", req)
+	}
+}
+
+// --- Reminders ---
+
+// The reason set_reminder takes minutes instead of a clock time. Resolving the
+// offset here, against a real instant, is what keeps "in twenty hours" on the
+// right day — routing it through HH:MM would throw the date away and let
+// nextOccurrence land it on whichever day that reading comes round next.
+func TestParseReminder(t *testing.T) {
+	// 2026-07-30 is a Thursday. 23:50 is chosen so the short offsets cross
+	// midnight, which is exactly where a clock-time round trip goes wrong.
+	now := time.Date(2026, 7, 30, 23, 50, 0, 0, istLocation)
+
+	tests := []struct {
+		name         string
+		in           string
+		hour, minute int
+		label        string
+	}{
+		{"relative", `{"text":"do laundry","in_minutes":45}`, 0, 35, "do laundry"},
+		{"relative within the hour", `{"text":"tea","in_minutes":5}`, 23, 55, "tea"},
+		{"relative one minute", `{"text":"x y","in_minutes":1}`, 23, 51, "x y"},
+		// Twenty hours out. A clock time could not express which day this is.
+		{"relative twenty hours", `{"text":"call back","in_minutes":1200}`, 19, 50, "call back"},
+		{"relative a week", `{"text":"bins","in_minutes":10080}`, 23, 50, "bins"},
+		{"absolute", `{"text":"call mum","time":"18:00"}`, 18, 0, "call mum"},
+		{"absolute single digit hour", `{"text":"call mum","time":"6:05"}`, 6, 5, "call mum"},
+		{"text trimmed", `{"text":"  do laundry  ","in_minutes":45}`, 0, 35, "do laundry"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseReminder(json.RawMessage(tt.in), now)
+			if err != nil {
+				t.Fatalf("parseReminder(%s): %v", tt.in, err)
+			}
+			if got.Kind != kindReminder {
+				t.Errorf("kind = %q, want %q", got.Kind, kindReminder)
+			}
+			// A repeating reminder is a contradiction: it says one thing once.
+			if got.Days != 0 {
+				t.Errorf("days = %07b, want 0 — reminders are one-shot", got.Days)
+			}
+			if got.Hour != tt.hour || got.Minute != tt.minute {
+				t.Errorf("time = %02d:%02d, want %02d:%02d", got.Hour, got.Minute, tt.hour, tt.minute)
+			}
+			if got.Label != tt.label {
+				t.Errorf("label = %q, want %q", got.Label, tt.label)
+			}
+		})
+	}
+}
+
+// A long message is truncated rather than refused — a reminder that arrives
+// clipped still does its job, and one that never got set does not.
+func TestParseReminderTruncatesLongText(t *testing.T) {
+	long := strings.Repeat("a", alarmLabelMax+40)
+	got, err := parseReminder(
+		json.RawMessage(fmt.Sprintf(`{"text":%q,"in_minutes":5}`, long)), time.Now())
+	if err != nil {
+		t.Fatalf("parseReminder: %v", err)
+	}
+	if len(got.Label) > alarmLabelMax {
+		t.Errorf("label is %d chars, want <= %d", len(got.Label), alarmLabelMax)
+	}
+}
+
+func TestParseReminderRefusals(t *testing.T) {
+	for _, in := range []string{
+		`{"in_minutes":45}`,                                    // no text: a noise at a time
+		`{"text":"","in_minutes":45}`,                          // empty text
+		`{"text":"   ","in_minutes":45}`,                       // whitespace is empty
+		`{"text":"do laundry"}`,                                // neither when
+		`{"text":"do laundry","in_minutes":45,"time":"18:00"}`, // both whens
+		`{"text":"do laundry","in_minutes":0}`,                 // now is not later
+		`{"text":"do laundry","in_minutes":-5}`,                // the past
+		`{"text":"do laundry","in_minutes":10081}`,             // past a week
+		`{"text":"do laundry","time":"25:00"}`,                 // not a time of day
+		`{"text":"do laundry","time":"in a bit"}`,              // relative, which this field is not
+		`not json`,
+	} {
+		t.Run(in, func(t *testing.T) {
+			_, err := parseReminder(json.RawMessage(in), time.Now())
+			if err == nil {
+				t.Fatalf("parseReminder(%s) was accepted", in)
+			}
+			var refused *actionError
+			if !errors.As(err, &refused) {
+				t.Fatalf("parseReminder(%s) returned %T, want *actionError", in, err)
+			}
+			// Silence is the one unacceptable failure: it leaves someone believing
+			// a reminder is set when it is not.
+			if refused.spoken == "" {
+				t.Errorf("parseReminder(%s) refused with nothing to say aloud", in)
+			}
+		})
+	}
+}
+
+// A reminder reads its text back, because the text is the point and mishearing
+// it is the failure people actually notice.
+func TestConfirmItemReminder(t *testing.T) {
+	tests := []struct {
+		item db.ScheduledItem
+		want string
+	}{
+		{db.ScheduledItem{Kind: kindReminder, Hour: 0, Minute: 35, Label: "do laundry"},
+			"I'll remind you to do laundry at 12:35 AM."},
+		{db.ScheduledItem{Kind: kindReminder, Hour: 18, Minute: 0, Label: "call mum"},
+			"I'll remind you to call mum at 6 PM."},
+		// Days must never leak into a reminder's confirmation, even if a row
+		// somehow carried them: "every weekday" from something that fires once
+		// would be a lie about what was stored.
+		{db.ScheduledItem{Kind: kindReminder, Hour: 7, Minute: 0, Days: weekdaysMask, Label: "x"},
+			"I'll remind you to x at 7 AM."},
+		{db.ScheduledItem{Kind: kindReminder, Hour: 9, Minute: 5}, "I'll remind you at 9:05 AM."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			if got := confirmItem(tt.item); got != tt.want {
+				t.Errorf("confirmItem = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Prompt text, same reasoning as the set_alarm and set_light guards: Go cannot
+// check the wording works, only that it is still there. The rule at stake is the
+// one that keeps relative requests off the clock-time field.
+func TestReminderToolPrefersMinutes(t *testing.T) {
+	props, _ := reminderTool["input_schema"].(map[string]any)["properties"].(map[string]any)
+
+	mins, _ := props["in_minutes"].(map[string]any)["description"].(string)
+	for _, want := range []string{"Prefer this over", "never both"} {
+		if !strings.Contains(mins, want) {
+			t.Errorf("set_reminder in_minutes description no longer says %q", want)
+		}
+	}
+
+	// The description has to keep alarms and reminders apart, or every "wake me"
+	// becomes a reminder that speaks once and lets you sleep through it.
+	desc, _ := reminderTool["description"].(string)
+	for _, want := range []string{"does not ring", "use set_alarm instead"} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("set_reminder description no longer says %q", want)
+		}
+	}
+
+	// text is the only required field: the two time fields are alternatives, and
+	// requiring either would make one of the two phrasings impossible.
+	req, _ := reminderTool["input_schema"].(map[string]any)["required"].([]string)
+	if !reflect.DeepEqual(req, []string{"text"}) {
+		t.Errorf("set_reminder required = %v, want [text]", req)
 	}
 }

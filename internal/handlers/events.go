@@ -33,6 +33,17 @@ func (h *Handlers) Events(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// And the schedule, as a second event. This is what makes a reconnect
+	// self-healing: the Pi fires alarms and reminders from its own clock against
+	// the list it was last pushed, so a Pi that rebooted at 06:59 has to be handed
+	// the schedule again before 07:00 — and this is the moment it asks.
+	if list, err := h.DB.ListScheduled(alarmRingCap); err == nil {
+		if b, err := json.Marshal(map[string]any{"scheduled": list}); err == nil {
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+
 	ping := time.NewTicker(30 * time.Second)
 	defer ping.Stop()
 
