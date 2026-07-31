@@ -55,6 +55,10 @@ func main() {
 	// Countdown timer
 	mux.HandleFunc("POST /api/timer", h.SetTimer)
 
+	// Desk lamp. The bulb answers UDP on the Pi's LAN and Railway is not on it,
+	// so this validates the command and hands it to the Pi over the SSE hub.
+	mux.HandleFunc("POST /api/light", h.SetLight)
+
 	// Alarms and reminders. The Pi fires these from its own clock against the
 	// list pushed to it over SSE, so nothing here runs on a schedule — /fired is
 	// the Pi reporting after the fact, and /dismiss and /snooze are the phone or
@@ -76,6 +80,9 @@ func main() {
 
 	// "Hey Desky" voice assistant
 	mux.HandleFunc("POST /voice/listening", h.Listening)
+	// The phone asking the desk to listen, as though the wake word had fired.
+	// Separate from /voice/listening, which is the Pi reporting it already has.
+	mux.HandleFunc("POST /voice/trigger", h.Trigger)
 	mux.HandleFunc("POST /voice/ask", h.Ask)
 	mux.HandleFunc("POST /voice/audio", h.Audio)
 	mux.HandleFunc("POST /voice/speech", h.Speech)

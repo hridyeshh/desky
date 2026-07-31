@@ -138,6 +138,33 @@ func (h *Handlers) Listening(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"state": v.State})
 }
 
+// Trigger handles POST /voice/trigger: the phone asking the desk to start
+// listening, as though the wake word had fired.
+//
+// Deliberately not the same endpoint as /voice/listening. That one is the Pi
+// reporting that it *has* started; this one is an instruction to start. Folding
+// them together would make the Pi's own report bounce back off the hub and
+// trigger it again, forever.
+//
+// The nonce is what the Pi watches. A bare "listening" state would not do: the
+// row is already listening on a second tap, so nothing would change and no
+// event would reach the microphone.
+func (h *Handlers) Trigger(w http.ResponseWriter, r *http.Request) {
+	v, err := h.DB.SetVoiceListening()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not set listening state")
+		return
+	}
+	h.broadcastVoice(v)
+
+	nonce := time.Now().UnixNano()
+	if b, err := json.Marshal(map[string]any{"voice_trigger": nonce}); err == nil {
+		h.Hub.broadcast(string(b))
+	}
+	log.Printf("voice: remote trigger %d", nonce)
+	writeJSON(w, http.StatusOK, map[string]any{"state": v.State, "trigger": nonce})
+}
+
 // Ask handles POST /voice/ask: records the question as 'thinking', calls Claude
 // with web search enabled synchronously, then records the answer as 'answered'.
 // Each state change is broadcast over SSE.
