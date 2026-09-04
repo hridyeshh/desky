@@ -360,8 +360,17 @@ func (h *Handlers) SnoozeScheduled(w http.ResponseWriter, r *http.Request) {
 // the server, so the Pi receives it the way it receives everything else — over
 // the SSE stream, where a reconnect replays it.
 func (h *Handlers) storeItem(spec *scheduledSpec) (db.ScheduledItem, error) {
-	id, err := h.DB.CreateItem(spec.Kind, spec.Hour, spec.Minute, spec.Days, spec.Label,
-		nextOccurrence(spec.Hour, spec.Minute, spec.Days, time.Now()))
+	// A spec that already knows its instant keeps it. Only a relative reminder
+	// does, and only because deriving one back from Hour/Minute cannot: "in a
+	// week" and "in a minute" reduce to the same clock reading, so nextOccurrence
+	// would put both inside the next 24 hours. Everything else — every alarm,
+	// every reminder given as a clock time — genuinely is a rule about a time of
+	// day, and wants the weekday arithmetic.
+	fireAt := spec.FireAt
+	if fireAt.IsZero() {
+		fireAt = nextOccurrence(spec.Hour, spec.Minute, spec.Days, time.Now())
+	}
+	id, err := h.DB.CreateItem(spec.Kind, spec.Hour, spec.Minute, spec.Days, spec.Label, fireAt)
 	if err != nil {
 		return db.ScheduledItem{}, err
 	}

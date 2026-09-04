@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"desky/internal/db"
 )
@@ -459,7 +460,12 @@ func TestHasSubstance(t *testing.T) {
 		{"real question", "what is the weather", true},
 		{"short real question", "what time", true},
 		{"long single word is still one word", "supercalifragilistic", false},
-		{"multibyte counted by rune not byte", "¿qué hora es?", true},
+		{"multibyte question is long enough", "¿qué hora es?", true},
+		// The case that separates a rune count from a byte count. Seven runes is
+		// under the floor; eleven bytes is over it, so a byte-counting
+		// implementation would let this through. "¿qué hora es?" cannot show the
+		// difference — it clears eight either way.
+		{"short multibyte is not substance", "é é é é", false},
 	}
 
 	for _, tt := range tests {
@@ -513,6 +519,16 @@ func TestParseAlarm(t *testing.T) {
 			got, err := parseAlarm(json.RawMessage(tt.in))
 			if err != nil {
 				t.Fatalf("parseAlarm(%s): %v", tt.in, err)
+			}
+			// An alarm stored under the wrong kind is a reminder: it speaks once
+			// and never rings, which is the one thing an alarm has to do.
+			if got.Kind != kindAlarm {
+				t.Errorf("kind = %q, want %q", got.Kind, kindAlarm)
+			}
+			// A rule about a time of day, so it resolves through the weekday
+			// arithmetic rather than carrying an instant of its own.
+			if !got.FireAt.IsZero() {
+				t.Errorf("FireAt = %s, want zero — an alarm is a recurring rule", got.FireAt)
 			}
 			if got.Hour != tt.hour || got.Minute != tt.minute {
 				t.Errorf("time = %02d:%02d, want %02d:%02d", got.Hour, got.Minute, tt.hour, tt.minute)
@@ -711,21 +727,41 @@ func TestParseReminder(t *testing.T) {
 	// midnight, which is exactly where a clock-time round trip goes wrong.
 	now := time.Date(2026, 7, 30, 23, 50, 0, 0, istLocation)
 
+	// fireAt is what storeItem will actually write to next_at, so the assertion
+	// below is on the instant the alarm rings — not on the clock reading, which
+	// is the same for "in a minute" and "in a week" and was hiding a six-day
+	// error behind two passing cases.
+	fireAt := func(spec *scheduledSpec) time.Time {
+		if !spec.FireAt.IsZero() {
+			return spec.FireAt
+		}
+		return nextOccurrence(spec.Hour, spec.Minute, spec.Days, now)
+	}
+
 	tests := []struct {
-		name         string
-		in           string
-		hour, minute int
-		label        string
+		name string
+		in   string
+		// want is the full instant, in IST.
+		want  string
+		label string
 	}{
-		{"relative", `{"text":"do laundry","in_minutes":45}`, 0, 35, "do laundry"},
-		{"relative within the hour", `{"text":"tea","in_minutes":5}`, 23, 55, "tea"},
-		{"relative one minute", `{"text":"x y","in_minutes":1}`, 23, 51, "x y"},
+		{"relative", `{"text":"do laundry","in_minutes":45}`, "2026-07-31 00:35", "do laundry"},
+		{"relative within the hour", `{"text":"tea","in_minutes":5}`, "2026-07-30 23:55", "tea"},
+		{"relative one minute", `{"text":"x y","in_minutes":1}`, "2026-07-30 23:51", "x y"},
 		// Twenty hours out. A clock time could not express which day this is.
-		{"relative twenty hours", `{"text":"call back","in_minutes":1200}`, 19, 50, "call back"},
-		{"relative a week", `{"text":"bins","in_minutes":10080}`, 23, 50, "bins"},
-		{"absolute", `{"text":"call mum","time":"18:00"}`, 18, 0, "call mum"},
-		{"absolute single digit hour", `{"text":"call mum","time":"6:05"}`, 6, 5, "call mum"},
-		{"text trimmed", `{"text":"  do laundry  ","in_minutes":45}`, 0, 35, "do laundry"},
+		{"relative twenty hours", `{"text":"call back","in_minutes":1200}`, "2026-07-31 19:50", "call back"},
+		// The case that was wrong for six days: 10080 minutes is exactly a week,
+		// so it lands on the same clock reading as `now` and a rederived date
+		// puts it tomorrow.
+		{"relative a week", `{"text":"bins","in_minutes":10080}`, "2026-08-06 23:50", "bins"},
+		// Just past 24 hours — the first offset a clock reading cannot express,
+		// and the near edge of the same bug.
+		{"relative just over a day", `{"text":"vet","in_minutes":1441}`, "2026-07-31 23:51", "vet"},
+		// An absolute time is a rule about a time of day and is meant to roll
+		// forward to the next one, which is why it keeps the weekday arithmetic.
+		{"absolute", `{"text":"call mum","time":"18:00"}`, "2026-07-31 18:00", "call mum"},
+		{"absolute single digit hour", `{"text":"call mum","time":"6:05"}`, "2026-07-31 06:05", "call mum"},
+		{"text trimmed", `{"text":"  do laundry  ","in_minutes":45}`, "2026-07-31 00:35", "do laundry"},
 	}
 
 	for _, tt := range tests {
@@ -741,8 +777,18 @@ func TestParseReminder(t *testing.T) {
 			if got.Days != 0 {
 				t.Errorf("days = %07b, want 0 — reminders are one-shot", got.Days)
 			}
-			if got.Hour != tt.hour || got.Minute != tt.minute {
-				t.Errorf("time = %02d:%02d, want %02d:%02d", got.Hour, got.Minute, tt.hour, tt.minute)
+			want, err := time.ParseInLocation("2006-01-02 15:04", tt.want, istLocation)
+			if err != nil {
+				t.Fatalf("bad fixture %q: %v", tt.want, err)
+			}
+			if at := fireAt(got); !at.Equal(want) {
+				t.Errorf("fires at %s, want %s",
+					at.Format("2006-01-02 15:04 Mon"), want.Format("2006-01-02 15:04 Mon"))
+			}
+			// The row still stores the clock reading, and confirmItem speaks it.
+			if got.Hour != want.Hour() || got.Minute != want.Minute() {
+				t.Errorf("stored clock time = %02d:%02d, want %02d:%02d",
+					got.Hour, got.Minute, want.Hour(), want.Minute())
 			}
 			if got.Label != tt.label {
 				t.Errorf("label = %q, want %q", got.Label, tt.label)
@@ -754,14 +800,41 @@ func TestParseReminder(t *testing.T) {
 // A long message is truncated rather than refused — a reminder that arrives
 // clipped still does its job, and one that never got set does not.
 func TestParseReminderTruncatesLongText(t *testing.T) {
-	long := strings.Repeat("a", alarmLabelMax+40)
-	got, err := parseReminder(
-		json.RawMessage(fmt.Sprintf(`{"text":%q,"in_minutes":5}`, long)), time.Now())
-	if err != nil {
-		t.Fatalf("parseReminder: %v", err)
+	// Devanagari, not "aaaa...": in ASCII a byte cut and a rune cut are the same
+	// cut, so an ASCII fixture cannot tell a correct implementation from one that
+	// slices the string in half through a character. The broken tail would go
+	// out to the TTS request and onto the panel.
+	for _, long := range []string{
+		strings.Repeat("a", alarmLabelMax+40),
+		strings.Repeat("नमस्ते ", alarmLabelMax),
+		strings.Repeat("🔔", alarmLabelMax+5),
+	} {
+		got, err := parseReminder(
+			json.RawMessage(fmt.Sprintf(`{"text":%q,"in_minutes":5}`, long)), time.Now())
+		if err != nil {
+			t.Fatalf("parseReminder(%.20q…): %v", long, err)
+		}
+		if n := utf8.RuneCountInString(got.Label); n > alarmLabelMax {
+			t.Errorf("label is %d runes, want <= %d", n, alarmLabelMax)
+		}
+		if !utf8.ValidString(got.Label) {
+			t.Errorf("label %q was cut mid-character", got.Label)
+		}
 	}
-	if len(got.Label) > alarmLabelMax {
-		t.Errorf("label is %d chars, want <= %d", len(got.Label), alarmLabelMax)
+}
+
+// Alarm labels go through the same clip, and are read aloud the same way.
+func TestParseAlarmTruncatesLongLabel(t *testing.T) {
+	long := strings.Repeat("नमस्ते ", alarmLabelMax)
+	got, err := parseAlarm(json.RawMessage(fmt.Sprintf(`{"time":"07:00","label":%q}`, long)))
+	if err != nil {
+		t.Fatalf("parseAlarm: %v", err)
+	}
+	if n := utf8.RuneCountInString(got.Label); n > alarmLabelMax {
+		t.Errorf("label is %d runes, want <= %d", n, alarmLabelMax)
+	}
+	if !utf8.ValidString(got.Label) {
+		t.Errorf("label %q was cut mid-character", got.Label)
 	}
 }
 
@@ -851,5 +924,47 @@ func TestReminderToolPrefersMinutes(t *testing.T) {
 	req, _ := reminderTool["input_schema"].(map[string]any)["required"].([]string)
 	if !reflect.DeepEqual(req, []string{"text"}) {
 		t.Errorf("set_reminder required = %v, want [text]", req)
+	}
+}
+
+// A light command that came in over /voice/ask has to leave over the SSE hub:
+// the phone that asked has no route to the bulb, and the Pi is not in that
+// request at all. This checks the envelope the Pi pops the command out of —
+// `bulb_action`, matching _apply_event_data in display/main.py — because a
+// rename on this side is invisible until a spoken "cool, light on" is followed
+// by a light that does not move.
+func TestBroadcastBulbEnvelopeReachesSubscribers(t *testing.T) {
+	h := &Handlers{Hub: NewHub()}
+	ch := h.Hub.register()
+	defer h.Hub.unregister(ch)
+
+	a, err := parseBulbAction(json.RawMessage(`{"on":true}`))
+	if err != nil {
+		t.Fatalf("parseBulbAction: %v", err)
+	}
+	h.broadcastBulb(a)
+
+	select {
+	case msg := <-ch:
+		var got struct {
+			Action *struct {
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			} `json:"bulb_action"`
+		}
+		if err := json.Unmarshal([]byte(msg), &got); err != nil {
+			t.Fatalf("unmarshal %q: %v", msg, err)
+		}
+		if got.Action == nil {
+			t.Fatalf("no bulb_action key in %q", msg)
+		}
+		if got.Action.Method != "setPilot" {
+			t.Errorf("method = %q, want \"setPilot\"", got.Action.Method)
+		}
+		if got.Action.Params["state"] != true {
+			t.Errorf("params = %v, want state:true", got.Action.Params)
+		}
+	default:
+		t.Fatal("nothing on the hub — the Pi would never hear the command")
 	}
 }

@@ -179,14 +179,18 @@ func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "question is required")
 		return
 	}
-	h.answerQuestion(w, question)
+	h.answerQuestion(w, question, false)
 }
 
 // answerQuestion runs the thinking -> answered/error state machine for a
 // question already extracted from the request. Shared by Ask (question arrives
 // as JSON) and Audio (question arrives as speech), so both paths broadcast the
 // same states in the same order.
-func (h *Handlers) answerQuestion(w http.ResponseWriter, question string) {
+//
+// piIsCaller says whether the device on the other end of this request is the Pi.
+// It decides how a light command gets delivered, and nothing else — see the
+// action block at the end.
+func (h *Handlers) answerQuestion(w http.ResponseWriter, question string, piIsCaller bool) {
 	// Immediately reflect the pending question so the Pi can show "thinking".
 	v, err := h.DB.SetVoiceThinking(question)
 	if err != nil {
@@ -265,13 +269,24 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question string) {
 		"state":    v.State,
 	}
 	// Only the Pi can carry this out: the bulb answers UDP on the Pi's LAN and
-	// this server is not on it. The action rides the response body rather than
-	// the SSE hub because the hub fans out to every screen and every browser,
-	// and a command wants exactly one recipient — the device that just asked.
-	// It is deliberately not stored: it is consumed in this same request, so
-	// there is no pending-action row to reconcile and nothing to replay.
+	// this server is not on it.
+	//
+	// When the Pi asked, the action rides the response body — one recipient,
+	// the device that just asked, and it acts on the reply it is already
+	// reading. When the *phone* asked, that body goes to a device with no route
+	// to the bulb, so the command has to leave by the same door /api/light uses:
+	// the SSE hub, where the Pi is listening. Without this a spoken-style
+	// question typed into the app answered "cool, light on" and nothing moved.
+	//
+	// It stays in the body either way: the app reads it only to badge the
+	// exchange as having touched the light, and dropping it would lose that.
+	// Never stored — it is consumed in this same request, so there is no
+	// pending-action row to reconcile and nothing to replay.
 	if action != nil {
 		resp["action"] = action
+		if !piIsCaller {
+			h.broadcastBulb(action)
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -356,7 +371,7 @@ func (h *Handlers) Audio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.answerQuestion(w, question)
+	h.answerQuestion(w, question, true)
 }
 
 // transcribe forwards the audio to Groq's Whisper endpoint and returns the
@@ -908,6 +923,20 @@ const (
 // produce a sentence neither one can show.
 const alarmLabelMax = 40
 
+// clipLabel trims a label to alarmLabelMax *runes*.
+//
+// Runes, not bytes: a byte cut lands mid-character in any script that needs more
+// than one byte per letter, and the broken tail survives all the way to the
+// panel and to the TTS request. The cap is about how much fits on a 240px row
+// and how long it takes to say, and neither of those is measured in bytes.
+func clipLabel(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) > alarmLabelMax {
+		s = strings.TrimSpace(string([]rune(s)[:alarmLabelMax]))
+	}
+	return s
+}
+
 var alarmTool = map[string]any{
 	"name": "set_alarm",
 	"description": "Set an alarm on the desk display. Use this when the user asks to be woken or " +
@@ -962,6 +991,18 @@ type scheduledSpec struct {
 	Minute int
 	Days   int
 	Label  string
+
+	// When the rule already resolves to one specific instant, that instant.
+	// Zero means "derive it from Hour/Minute/Days", which is what a recurring
+	// alarm and an absolute-time reminder both want.
+	//
+	// A relative reminder is the one case where the clock time is lossy: "in a
+	// week" and "in a minute" can produce the same HH:MM, and re-deriving a date
+	// from that lands on whichever day the reading next comes round — tomorrow,
+	// always, for anything past 24 hours. Hour and Minute are still filled in
+	// because the row stores them and confirmItem reads them back aloud; this is
+	// what the alarm actually fires on.
+	FireAt time.Time
 }
 
 // clockTime matches the 24-hour time the tool asks for. Seconds are tolerated
@@ -1016,10 +1057,7 @@ func parseAlarm(raw json.RawMessage) (*scheduledSpec, error) {
 		return nil, refuse(vague, "set_alarm: %v", err)
 	}
 
-	spec.Label = strings.TrimSpace(in.Label)
-	if len(spec.Label) > alarmLabelMax {
-		spec.Label = strings.TrimSpace(spec.Label[:alarmLabelMax])
-	}
+	spec.Label = clipLabel(in.Label)
 	return spec, nil
 }
 
@@ -1155,15 +1193,12 @@ func parseReminder(raw json.RawMessage, now time.Time) (*scheduledSpec, error) {
 		return nil, refuse(vague, "set_reminder input not valid JSON: %w", err)
 	}
 
-	text := strings.TrimSpace(in.Text)
+	text := clipLabel(in.Text)
 	if text == "" {
 		// A reminder with no text is a noise at a time. The whole content of the
 		// feature is the sentence it says.
 		return nil, refuse("I didn't catch what to remind you about.",
 			"set_reminder called with empty text")
-	}
-	if len(text) > alarmLabelMax {
-		text = strings.TrimSpace(text[:alarmLabelMax])
 	}
 
 	hasTime := strings.TrimSpace(in.Time) != ""
@@ -1187,6 +1222,7 @@ func parseReminder(raw json.RawMessage, now time.Time) (*scheduledSpec, error) {
 		}
 		at := now.In(istLocation).Add(time.Duration(m) * time.Minute)
 		spec.Hour, spec.Minute = at.Hour(), at.Minute()
+		spec.FireAt = at
 		return spec, nil
 	}
 
