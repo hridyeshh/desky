@@ -29,6 +29,48 @@ type Config struct {
 	Prev2      string `json:"prev_2"`
 	Prev3      string `json:"prev_3"`
 	Brightness int    `json:"brightness"`
+	// NightMode is the rule the phone edits: "auto", "on" or "off". NightActive
+	// is what that rule resolves to right now, and it is derived on every read
+	// rather than stored — a stored flag would need something to wake up at
+	// 22:00 and flip it, and nothing here runs on a schedule.
+	//
+	// Both are sent because they answer different questions: the app renders the
+	// rule in its picker, and the Pi only ever wants the verdict.
+	NightMode   string `json:"night_mode"`
+	NightActive bool   `json:"night_active"`
+}
+
+// The warm window: 22:00 until 07:00 the next morning.
+const (
+	nightStartHour = 22
+	nightEndHour   = 7
+)
+
+// istLocation is Asia/Kolkata, the display's timezone, with the same fixed
+// +5:30 fallback handlers.istLocation uses for the clock widget. Duplicated
+// rather than shared because handlers already imports this package.
+var istLocation = func() *time.Location {
+	if loc, err := time.LoadLocation("Asia/Kolkata"); err == nil {
+		return loc
+	}
+	return time.FixedZone("IST", 5*60*60+30*60)
+}()
+
+// nightActive resolves a night_mode rule against a wall clock.
+//
+// The window wraps midnight, so the test is an OR of two half-open ranges
+// rather than the single range a same-day window would use: 22:00-23:59 belongs
+// to the evening that opened it and 00:00-06:59 to the morning that closes it.
+// Writing it as start <= h && h < end would make the window empty.
+func nightActive(mode string, now time.Time) bool {
+	switch mode {
+	case "on":
+		return true
+	case "off":
+		return false
+	}
+	h := now.In(istLocation).Hour()
+	return h >= nightStartHour || h < nightEndHour
 }
 
 // DB wraps the sql.DB connection.
@@ -82,6 +124,7 @@ func (d *DB) Migrate() error {
 		`ALTER TABLE config ADD COLUMN IF NOT EXISTS prev_2 TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE config ADD COLUMN IF NOT EXISTS prev_3 TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE config ADD COLUMN IF NOT EXISTS brightness INTEGER NOT NULL DEFAULT 100`,
+		`ALTER TABLE config ADD COLUMN IF NOT EXISTS night_mode TEXT NOT NULL DEFAULT 'auto'`,
 	} {
 		if _, err := d.conn.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate config columns: %w", err)
@@ -511,19 +554,25 @@ func (d *DB) GetConfig() (Config, error) {
 	var c Config
 	err := d.conn.QueryRow(
 		`SELECT screen1, screen2, screen3, power_state, gif_url_1, gif_url_2, gif_url_3,
-		        timer_end_1, timer_end_2, timer_end_3, prev_1, prev_2, prev_3, brightness
+		        timer_end_1, timer_end_2, timer_end_3, prev_1, prev_2, prev_3, brightness,
+		        night_mode
 		 FROM config WHERE id = 1`,
 	).Scan(&c.Screen1, &c.Screen2, &c.Screen3, &c.PowerState, &c.GifURL1, &c.GifURL2, &c.GifURL3,
-		&c.TimerEnd1, &c.TimerEnd2, &c.TimerEnd3, &c.Prev1, &c.Prev2, &c.Prev3, &c.Brightness)
+		&c.TimerEnd1, &c.TimerEnd2, &c.TimerEnd3, &c.Prev1, &c.Prev2, &c.Prev3, &c.Brightness,
+		&c.NightMode)
 	if err != nil {
 		return c, fmt.Errorf("get config: %w", err)
 	}
+	// Every path that returns a Config ends here, so deriving it once at this
+	// choke point is what keeps night_active from going missing on the SSE
+	// broadcasts that carry a config to the Pi.
+	c.NightActive = nightActive(c.NightMode, time.Now())
 	return c, nil
 }
 
 // UpdateConfig applies partial updates. Any non-nil field is written; nil
 // fields are left unchanged. Returns the updated full config.
-func (d *DB) UpdateConfig(screen1, screen2, screen3, gifURL1, gifURL2, gifURL3 *string, brightness *int) (Config, error) {
+func (d *DB) UpdateConfig(screen1, screen2, screen3, gifURL1, gifURL2, gifURL3 *string, brightness *int, nightMode *string) (Config, error) {
 	_, err := d.conn.Exec(`
 		UPDATE config SET
 			screen1    = COALESCE($1, screen1),
@@ -532,9 +581,10 @@ func (d *DB) UpdateConfig(screen1, screen2, screen3, gifURL1, gifURL2, gifURL3 *
 			gif_url_1  = COALESCE($4, gif_url_1),
 			gif_url_2  = COALESCE($5, gif_url_2),
 			gif_url_3  = COALESCE($6, gif_url_3),
-			brightness = COALESCE($7, brightness)
+			brightness = COALESCE($7, brightness),
+			night_mode = COALESCE($8, night_mode)
 		WHERE id = 1
-	`, screen1, screen2, screen3, gifURL1, gifURL2, gifURL3, brightness)
+	`, screen1, screen2, screen3, gifURL1, gifURL2, gifURL3, brightness, nightMode)
 	if err != nil {
 		return Config{}, fmt.Errorf("update config: %w", err)
 	}
