@@ -90,8 +90,9 @@ const voiceSystemPrompt = "You are Desky, a voice assistant on a small desk disp
 	"capabilities than those. If asked for something you cannot do, say so in one short sentence. When " +
 	"you do use the tool, a few words alongside it is plenty — \"setting the mood\", \"done\" — since " +
 	"that is what gets read aloud. A request only about how bright the light should be sets brightness " +
-	"and nothing else; scene is only ever one of the scenes the tool lists, never a mood word that is " +
-	"not one of them. " +
+	"and nothing else. When you are told a mood, a feeling or an activity for the light to match, pick " +
+	"the closest of the scenes the tool lists; scene is only ever one of those names, never a word that " +
+	"is not on the list. " +
 	"You can also set an alarm on the display through the set_alarm tool. Use it when you are asked to " +
 	"be woken or reminded at a time — \"wake me at seven\", \"set an alarm for half six\", \"remind me " +
 	"in twenty minutes\". The tool takes a 24-hour clock time and nothing relative, so work the actual " +
@@ -652,8 +653,10 @@ var lightTool = map[string]any{
 		"single call; brightness may accompany any of them. " +
 		"Choosing between brightness and scene: when the request is only about how bright or dim the " +
 		"light should be (\"dim the lights\", \"make it darker\", \"turn it down\", \"brighter\"), set " +
-		"brightness alone and leave scene, rgb and temp out entirely. Reach for scene only when the " +
-		"request names one of the listed scenes or plainly means one of them.",
+		"brightness alone and leave scene, rgb and temp out entirely. Reach for scene when the request " +
+		"names one of the listed scenes, plainly means one, or tells you a mood, feeling or activity " +
+		"for the light to match (\"I'm feeling romantic\", \"set a chill mood\", \"I'm stressed\", " +
+		"\"party time\").",
 	"input_schema": map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -676,10 +679,20 @@ var lightTool = map[string]any{
 				"description": "A built-in lighting scene, by name, chosen from this list. Map the " +
 					"user's words onto the closest listed scene when the meaning is clear — " +
 					"\"movie night\" is tv time, \"something tropical\" is mojito, \"for reading\" " +
-					"is focus. Never put a word here that is not on the list: if a mood word has no " +
-					"match (\"dusky\", \"moody\", \"chill\"), leave scene out entirely and express " +
-					"it with brightness or temp instead. One unlisted value fails the whole command " +
-					"and the light does not change at all.",
+					"is focus. A mood, feeling or activity picks a scene the same way: " +
+					"chill/relaxed/calm/unwinding is relax; stressed/anxious is ocean; " +
+					"sad/low/lonely/needing comfort is cozy, or fireplace when they want warmth; " +
+					"romantic/date night is romance, or candlelight when they want it soft; " +
+					"happy/cheerful is summer; fresh/hopeful is spring; energetic/hyped/dancing is " +
+					"party, or club when it is a night out; focused/studying/working is focus; " +
+					"sleepy/winding down is bedtime; going to sleep is night light; waking up is " +
+					"wake up; dreamy/creative is pastel colors; moody/evening is sunset; " +
+					"mysterious/deep is deepdive; nostalgic/autumnal is fall; nature is forest; " +
+					"spooky is halloween; festive is christmas. " +
+					"Never put a word here that is not on the list. A stray word that is not a " +
+					"mood being asked for — \"dusky\" is usually a mis-heard \"hey desky\" — leaves " +
+					"scene out entirely. One unlisted value fails the whole command and the light " +
+					"does not change at all.",
 			},
 			"rgb": map[string]any{
 				"type":        "array",

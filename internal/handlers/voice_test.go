@@ -67,6 +67,11 @@ func TestLightToolExplainsBrightnessVsScene(t *testing.T) {
 	if !strings.Contains(scene, "closest listed scene") {
 		t.Error("scene description lost permission to map meaning onto a listed name")
 	}
+	// A mood is a request for a scene, not for a brightness: "set a chill mood"
+	// has to land on relax, which is what the guide is there to say.
+	if !strings.Contains(scene, "chill/relaxed/calm/unwinding is relax") {
+		t.Error("scene description lost its mood-to-scene guide")
+	}
 
 	brightness, _ := props["brightness"].(map[string]any)["description"].(string)
 	// Without the ladder a relative request has no magnitude to land on, which is
@@ -103,6 +108,9 @@ func TestLiveToolRouting(t *testing.T) {
 		// Forbidding invention must not break scenes that were working.
 		{"named scene still routes", "make it cozy", "sceneId", "dimming"},
 		{"scene by meaning", "set it up for movie night", "sceneId", ""},
+		// A mood the user asks the light to match picks a scene.
+		{"mood picks a scene", "I'm feeling romantic, set the mood", "sceneId", ""},
+		{"chill mood", "set a chill mood", "sceneId", ""},
 	}
 
 	for _, tt := range tests {
