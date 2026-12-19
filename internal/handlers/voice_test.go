@@ -122,7 +122,7 @@ func TestLiveToolRouting(t *testing.T) {
 			if strings.Contains(tt.ask, "dusky") {
 				heard = tt.ask
 			}
-			_, action, _, err := askClaude(tt.ask, heard)
+			_, action, _, err := askClaude(tt.ask, heard, "")
 			if err != nil {
 				t.Fatalf("askClaude(%q): %v", tt.ask, err)
 			}
@@ -186,7 +186,7 @@ func TestLiveAddressee(t *testing.T) {
 		t.Run(tt.heard, func(t *testing.T) {
 			t.Parallel()
 			question, _ := stripWakeWord(tt.heard, true)
-			answer, action, item, err := askClaude(question, tt.heard)
+			answer, action, item, err := askClaude(question, tt.heard, "")
 			if err != nil && !errors.Is(err, errNotForMe) {
 				t.Fatalf("askClaude: %v", err) // errCalled too: every line here asks for something or nothing
 			}
@@ -219,7 +219,7 @@ func TestLiveCalled(t *testing.T) {
 		t.Run(tt.heard, func(t *testing.T) {
 			t.Parallel()
 			question, _ := stripWakeWord(tt.heard, true)
-			if answer, _, _, err := askClaude(question, tt.heard); !errors.Is(err, tt.want) {
+			if answer, _, _, err := askClaude(question, tt.heard, ""); !errors.Is(err, tt.want) {
 				t.Errorf("got %v, want %v (said %q)", err, tt.want, answer)
 			}
 		})

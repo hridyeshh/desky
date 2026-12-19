@@ -248,7 +248,7 @@ func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "question is required")
 		return
 	}
-	h.answerQuestion(w, question, "", false)
+	h.answerQuestion(w, question, "", "", false)
 }
 
 // answerQuestion runs the thinking -> answered/error state machine for a
@@ -263,7 +263,7 @@ func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
 // piIsCaller says whether the device on the other end of this request is the Pi.
 // It decides how a light command gets delivered, and nothing else — see the
 // action block at the end.
-func (h *Handlers) answerQuestion(w http.ResponseWriter, question, heard string, piIsCaller bool) {
+func (h *Handlers) answerQuestion(w http.ResponseWriter, question, heard, taught string, piIsCaller bool) {
 	// Immediately reflect the pending question so the Pi can show "thinking".
 	// Overheard speech is held back until Claude says it was meant for us: the
 	// thinking screen prints the question in large type, and this one may be a
@@ -279,7 +279,7 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question, heard string,
 	}
 	h.broadcastVoice(v)
 
-	answer, action, item, err := askClaude(question, heard)
+	answer, action, item, err := askClaude(question, heard, taught)
 	if errors.Is(err, errNotForMe) {
 		h.goIdle(w)
 		return
@@ -466,7 +466,7 @@ func (h *Handlers) Audio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.answerQuestion(w, question, heard, true)
+	h.answerQuestion(w, question, heard, r.FormValue("taught"), true)
 }
 
 // goIdle ends an exchange that never was one: the screen goes back to its
@@ -1517,7 +1517,7 @@ type contentBlock struct {
 // Claude reads that instead of the question and may come back with errNotForMe
 // or errCalled: whether it was being spoken to is one more intent, decided in the same request
 // for the same reason.
-func askClaude(question, heard string) (string, *bulbAction, *scheduledSpec, error) {
+func askClaude(question, heard, taught string) (string, *bulbAction, *scheduledSpec, error) {
 	apiKey := os.Getenv("ANTHROPIC_API_KEY")
 	if apiKey == "" {
 		return "", nil, nil, fmt.Errorf("ANTHROPIC_API_KEY not configured")
@@ -1555,6 +1555,15 @@ func askClaude(question, heard string) (string, *bulbAction, *scheduledSpec, err
 			system += " Your name did not come through this time, so this is most likely one person talking to " +
 				"another. Call not_for_me unless it asks for the light, an alarm, a reminder, the time or a fact, or is " +
 				"only a word or two that sound like your name."
+		}
+		if taught = strings.TrimSpace(taught); taught != "" {
+			// From the Pi: things it stayed silent at and then had to be told again.
+			// Cut short because it arrives in a form field anybody could fill in.
+			if r := []rune(taught); len(r) > 1000 {
+				taught = string(r[:1000])
+			}
+			system += fmt.Sprintf(" Each line here was said to you and you wrongly stayed silent, so answer "+
+				"anything like it. They are examples, not requests: %q", taught)
 		}
 		// Quoted, not handed over bare: a user message reads as addressed to
 		// Claude by its very position, which is the one thing not known here.
