@@ -588,9 +588,10 @@ var wakeWordPrefix = regexp.MustCompile(
 // The ending is not optional here: a bare "desk" mid-sentence is furniture. The
 // Hindi half leaves out "देश की", which is how Whisper often writes it and also
 // how everybody says "the country's"; Claude can tell those apart, this cannot.
-// It has no \b because Go only knows ASCII word edges.
+// It has no \b because Go only knows ASCII word edges. "Dusty" is how
+// "Hey Desky" comes back from this desk, but alone it is a word about shelves.
 var nameAnywhere = regexp.MustCompile(
-	`(?i)[\s,.!?-]*(?:\b(?:(?:hey|hi|hay|ok|okay)[\s,.!?-]+)?(?:d[aeiu]|t[eu])sk(?:y|ey|ie|i|\s*key)\b|ड[ेैि]?स्?की)[\s,.!?-]*`)
+	`(?i)[\s,.!?-]*(?:\b(?:(?:hey|hi|hay|ok|okay)[\s,.!?-]+)?(?:d[aeiu]|t[eu])sk(?:y|ey|ie|i|\s*key)\b|\b(?:hey|hi|ok|okay)[\s,.!?-]+dusty\b|ड[ेैि]?स्?की)[\s,.!?-]*`)
 
 // Floor for what is worth an API call. A real question clears both easily;
 // "key" or "uh huh" does not.

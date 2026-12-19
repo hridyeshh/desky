@@ -584,6 +584,8 @@ func TestTriage(t *testing.T) {
 		{"name lost, sentence is for Claude to judge", "Press key, brighten the light.", true, verdictAsk},
 		{"a scrap may be the name misspelt", "just keep", true, verdictAsk},
 		{"called, as Whisper writes it here", "Stay dusky.", true, verdictListen},
+		{"called, heard as dusty", "Hey Dusty.", true, verdictListen},
+		{"dusty is also just a word", "it's so dusty in here", true, verdictAsk},
 		{"called in Hindi", "डेस्की", true, verdictListen},
 		{"the country's is not the name", "देश की मदद करो", true, verdictAsk},
 		// Started on purpose: too thin is worth an error face, and "listen" must
