@@ -469,22 +469,25 @@ func (d *DB) SetVoiceThinking(question string) (VoiceConversation, error) {
 	return d.GetVoice()
 }
 
-// SetVoiceAnswered stores Claude's answer and flips state to 'answered'.
-func (d *DB) SetVoiceAnswered(answer string) (VoiceConversation, error) {
+// SetVoiceAnswered stores Claude's answer and flips state to 'answered'. The
+// question comes along because 'thinking' may have been set without it.
+func (d *DB) SetVoiceAnswered(question, answer string) (VoiceConversation, error) {
 	if _, err := d.conn.Exec(
-		`UPDATE voice_conversation SET answer = $1, state = 'answered', updated_at = NOW() WHERE id = 1`,
-		answer,
+		`UPDATE voice_conversation SET question = $1, answer = $2, state = 'answered', updated_at = NOW() WHERE id = 1`,
+		question, answer,
 	); err != nil {
 		return VoiceConversation{}, fmt.Errorf("set voice answered: %w", err)
 	}
 	return d.GetVoice()
 }
 
-// SetVoiceIdle resets state to 'idle' and clears the answer. Used on Claude
-// failure so state is never left stuck on 'thinking'.
+// SetVoiceIdle resets the row as though nothing had been said. Used when a
+// recording turned out to hold no question, so state is never left stuck on
+// 'listening' or 'thinking'. The question goes too: by then it can be a line of
+// somebody else's conversation, and /voice/latest would keep serving it.
 func (d *DB) SetVoiceIdle() (VoiceConversation, error) {
 	if _, err := d.conn.Exec(
-		`UPDATE voice_conversation SET answer = '', state = 'idle', updated_at = NOW() WHERE id = 1`,
+		`UPDATE voice_conversation SET question = '', answer = '', state = 'idle', updated_at = NOW() WHERE id = 1`,
 	); err != nil {
 		return VoiceConversation{}, fmt.Errorf("set voice idle: %w", err)
 	}

@@ -115,7 +115,14 @@ func TestLiveToolRouting(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, action, _, err := askClaude(tt.ask)
+			t.Parallel()
+			// "dusky" only ever reaches Claude out of a recording the name
+			// started, and there it is told that is how its name gets spelled.
+			heard := ""
+			if strings.Contains(tt.ask, "dusky") {
+				heard = tt.ask
+			}
+			_, action, _, err := askClaude(tt.ask, heard)
 			if err != nil {
 				t.Fatalf("askClaude(%q): %v", tt.ask, err)
 			}
@@ -129,6 +136,91 @@ func TestLiveToolRouting(t *testing.T) {
 				if _, ok := action.Params[tt.banKey]; ok {
 					t.Errorf("%q: %s should be absent, got %v", tt.ask, tt.banKey, action.Params)
 				}
+			}
+		})
+	}
+}
+
+// The half of the wake word no model on the Pi can do: telling "Desky, lights
+// off" from talk that merely has the name in it. Also decided inside Claude, so
+// also live:
+//
+//	DESKY_LIVE_TEST=1 go test -run TestLiveAddressee -v ./internal/handlers/
+func TestLiveAddressee(t *testing.T) {
+	if os.Getenv("DESKY_LIVE_TEST") == "" || os.Getenv("ANTHROPIC_API_KEY") == "" {
+		t.Skip("set DESKY_LIVE_TEST=1 and ANTHROPIC_API_KEY to run (costs real tokens)")
+	}
+
+	tests := []struct {
+		heard string
+		forUs bool
+	}{
+		{"Desky, turn on the lights.", true},
+		{"Turn off the lights, Desky.", true},
+		{"What time is it, Desky?", true},
+		{"Desky, do this for me, remind me to call mom at six.", true},
+		{"Yeah so I told him we'd be late. Desky, wake me up at seven.", true},
+		{"Desky, light band kar do.", true},
+		// What Whisper really wrote for "Hey Desky" on this desk.
+		{"Stay dusky, set a chill mood.", true},
+		{"Press key, brighten the light and set a warm wood.", true},
+		{"Turn on the focus mode.", true},
+		// Called by name for something it cannot do: say so, rather than ignore it.
+		{"Desky, send an email to my boss.", true},
+
+		// The name, without being called.
+		{"I told Desky to turn off the lights yesterday and it actually worked.", false},
+		{"So this is Desky, it's a little desk assistant I built.", false},
+		{"Kal Desky ne light band kar di thi.", false},
+		// Things that sound like the name, and the room they came from.
+		{"The desk is messy, can you clean it before they come?", false},
+		{"Becky, are you coming for dinner tonight?", false},
+		{"Did you send that email to the team yet?", false},
+		{"Where did you put my keys? Can you check the kitchen?", false},
+		{"Yeah, no, I think we should leave around five.", false},
+		{"And in today's news, the prime minister said on Monday that prices will fall.", false},
+		{"अरे सुनो ना, कल दस बजे मिलते हैं, दस मिनट पहले आ जाना", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.heard, func(t *testing.T) {
+			t.Parallel()
+			question, _ := stripWakeWord(tt.heard, true)
+			answer, action, item, err := askClaude(question, tt.heard)
+			if err != nil && !errors.Is(err, errNotForMe) {
+				t.Fatalf("askClaude: %v", err) // errCalled too: every line here asks for something or nothing
+			}
+			if got := err == nil; got != tt.forUs {
+				t.Errorf("answered = %v, want %v (said %q, action %v, item %v)", got, tt.forUs, answer, action, item)
+			}
+		})
+	}
+}
+
+// TestLiveCalled is the name on its own, spelled the ways Whisper really spells
+// it. These must reopen the microphone; the last two must not.
+func TestLiveCalled(t *testing.T) {
+	if os.Getenv("DESKY_LIVE_TEST") == "" || os.Getenv("ANTHROPIC_API_KEY") == "" {
+		t.Skip("set DESKY_LIVE_TEST=1 and ANTHROPIC_API_KEY to run (costs real tokens)")
+	}
+	tests := []struct {
+		heard string
+		want  error
+	}{
+		{"This key", errCalled},
+		{"okay dusty", errCalled},
+		{"Hey Despy.", errCalled},
+		{"デスキー", errCalled},
+		{"देसी सुनो", errCalled},
+		{"All right, yeah.", errNotForMe},
+		{"uh huh", errNotForMe},
+	}
+	for _, tt := range tests {
+		t.Run(tt.heard, func(t *testing.T) {
+			t.Parallel()
+			question, _ := stripWakeWord(tt.heard, true)
+			if answer, _, _, err := askClaude(question, tt.heard); !errors.Is(err, tt.want) {
+				t.Errorf("got %v, want %v (said %q)", err, tt.want, answer)
 			}
 		})
 	}
@@ -151,6 +243,10 @@ func TestParseBulbAction(t *testing.T) {
 		{"bare on restores last state", `{"on":true}`, map[string]any{"state": true}},
 		{"brightness", `{"on":true,"brightness":30}`, map[string]any{"state": true, "dimming": 30}},
 		{"full brightness", `{"on":true,"brightness":100}`, map[string]any{"state": true, "dimming": 100}},
+		// What Haiku sends for "dim the lights" more often than not.
+		{"on left out with brightness", `{"brightness":30}`, map[string]any{"state": true, "dimming": 30}},
+		{"on left out with scene", `{"scene":"tv time"}`, map[string]any{"state": true, "sceneId": 18}},
+		{"on left out, brightness zero is still off", `{"brightness":0}`, map[string]any{"state": false}},
 		// "Dim it to zero" is how people say "off".
 		{"brightness zero means off", `{"on":true,"brightness":0}`, map[string]any{"state": false}},
 		// Clamps: on a bounded scale "too big" has one sane reading.
@@ -216,7 +312,7 @@ func TestParseBulbActionRefusals(t *testing.T) {
 		name string
 		in   string
 	}{
-		{"missing on", `{"brightness":50}`},
+		{"nothing to set", `{}`},
 		{"malformed json", `{"on":`},
 		{"wrong type for on", `{"on":"yes"}`},
 		{"wrong type for brightness", `{"on":true,"brightness":"30"}`},
@@ -424,31 +520,85 @@ func TestCleanTranscript(t *testing.T) {
 	}
 }
 
-// The recording starts before the trigger fires, so the wake word is nearly
-// always the first thing Whisper hears.
+// The recording starts before the trigger fires, so the name is usually the first
+// thing Whisper hears — unless it was said last.
 func TestStripWakeWord(t *testing.T) {
 	tests := []struct {
-		name string
-		in   string
-		want string
+		name     string
+		in       string
+		anywhere bool
+		want     string
+		named    bool
 	}{
-		{"plain", "hey desky what is the weather", "what is the weather"},
-		{"comma after", "Hey Desky, what is the weather?", "what is the weather?"},
-		{"split spelling", "hey desk key what time is it", "what time is it"},
-		{"no greeting", "desky how tall is everest", "how tall is everest"},
-		{"alternate greeting", "ok desky play music", "play music"},
-		{"wake word only", "hey desky", ""},
-		{"wake word only with punctuation", "Hey, Desky!", ""},
-		{"absent leaves text untouched", "what is the weather", "what is the weather"},
+		{"plain", "hey desky what is the weather", false, "what is the weather", true},
+		{"comma after", "Hey Desky, what is the weather?", false, "what is the weather?", true},
+		{"split spelling", "hey desk key what time is it", false, "what time is it", true},
+		{"no greeting", "desky how tall is everest", false, "how tall is everest", true},
+		{"alternate greeting", "ok desky play music", false, "play music", true},
+		{"wake word only", "hey desky", false, "", true},
+		{"wake word only with punctuation", "Hey, Desky!", false, "", true},
+		{"absent leaves text untouched", "what is the weather", false, "what is the weather", false},
 		// The pattern is anchored and narrow on purpose: "key" starting a real
 		// question must survive, or we would silently truncate what was asked.
-		{"question starting with key", "key facts about mars", "key facts about mars"},
+		{"question starting with key", "key facts about mars", false, "key facts about mars", false},
+		// The optional endings used to eat into whatever came next: "top is
+		// frozen", and "s it raining" out of "is it raining".
+		{"word that only starts like it", "desktop is frozen", false, "desktop is frozen", false},
+		{"next word stays whole", "Desk is it raining", false, "is it raining", true},
+
+		{"name last", "Turn off the lights, Desky.", true, "Turn off the lights", true},
+		{"name in the middle", "So anyway. Hey Desky, lights off.", true, "lights off.", true},
+		{"misspelled mid-sentence", "Stay dusky, set a chill mood.", true, "set a chill mood.", true},
+		{"furniture is not a name", "put it on my desk please", true, "put it on my desk please", false},
+		// A tap: nobody called anybody, and the word itself is the question.
+		{"tapped question about the word", "what does dusky mean", false, "what does dusky mean", false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := stripWakeWord(tt.in); got != tt.want {
-				t.Errorf("stripWakeWord(%q) = %q, want %q", tt.in, got, tt.want)
+			got, named := stripWakeWord(tt.in, tt.anywhere)
+			if got != tt.want || named != tt.named {
+				t.Errorf("stripWakeWord(%q, %v) = %q, %v, want %q, %v",
+					tt.in, tt.anywhere, got, named, tt.want, tt.named)
+			}
+		})
+	}
+}
+
+// What gets settled before Claude is asked anything. The two that matter most
+// are opposites: "Desky, listen" must not come back as an error, and "yeah" from
+// across the room must not come back as anything.
+func TestTriage(t *testing.T) {
+	tests := []struct {
+		name      string
+		in        string
+		overheard bool
+		want      verdict
+	}{
+		{"just the name", "Desky.", true, verdictListen},
+		{"told to listen", "Desky, listen.", true, verdictListen},
+		{"told to listen, name last", "Listen up, Desky!", true, verdictListen},
+		{"are you there", "Hey Desky, are you there?", true, verdictListen},
+		{"one word command", "Desky, stop.", true, verdictAsk},
+		{"command", "Desky, turn on the lights.", true, verdictAsk},
+		{"name lost, sentence is for Claude to judge", "Press key, brighten the light.", true, verdictAsk},
+		{"a scrap may be the name misspelt", "just keep", true, verdictAsk},
+		{"called, as Whisper writes it here", "Stay dusky.", true, verdictListen},
+		{"called in Hindi", "डेस्की", true, verdictListen},
+		{"the country's is not the name", "देश की मदद करो", true, verdictAsk},
+		// Started on purpose: too thin is worth an error face, and "listen" must
+		// not send the Pi round again or a quiet room would loop.
+		{"tap, too thin", "key", false, verdictUnclear},
+		{"tap, told to listen", "Desky, listen.", false, verdictUnclear},
+		{"tap, question", "what time is it", false, verdictAsk},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			question, named := stripWakeWord(tt.in, tt.overheard)
+			if got := triage(question, named, tt.overheard); got != tt.want {
+				t.Errorf("triage(%q, named=%v, overheard=%v) = %d, want %d",
+					question, named, tt.overheard, got, tt.want)
 			}
 		})
 	}

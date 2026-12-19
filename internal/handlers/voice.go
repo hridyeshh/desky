@@ -78,7 +78,8 @@ const voiceSystemPrompt = "You are Desky, a voice assistant on a small desk disp
 	"Answer the question directly and conversationally, in plain text only — no markdown formatting, " +
 	"no headers, no bold/italic asterisks, no bullet points, no emoji, no horizontal rules. " +
 	"Keep your answer to 2-4 short sentences maximum, since this will be shown on a small screen and " +
-	"read aloud via text-to-speech. If the question involves current data (prices, scores, news), state " +
+	"read aloud via text-to-speech. " +
+	"If the question involves current data (prices, scores, news), state " +
 	"the key number or fact plainly and skip disclaimers about data freshness unless directly relevant. " +
 	"Only use the web_search tool when the question requires current, real-time, or recent information " +
 	"(prices, news, scores, weather, current events, or anything time-sensitive). For general knowledge, " +
@@ -107,6 +108,73 @@ const voiceSystemPrompt = "You are Desky, a voice assistant on a small desk disp
 	"clears. Waking someone, or anything repeating, is an alarm; everything else you are asked to be " +
 	"reminded of is a reminder. Give set_reminder the number of minutes from now whenever the request " +
 	"was relative, and a clock time only when one was actually named."
+
+// tappedPrompt is for a recording somebody started on purpose, and for typing.
+// Overheard speech must not see it: told to say "Sorry, I didn't catch that." to
+// anything garbled, Claude says it aloud to a room that was not talking to it.
+const tappedPrompt = " The question reaches you through speech recognition on a desk microphone, so it is sometimes room " +
+	"noise turned into words, someone else talking, another language, or half a sentence. If it does not " +
+	"read as something said to you, do not ask for context, guess at what was meant, or list what you can " +
+	"do — reply with exactly \"Sorry, I didn't catch that.\" and nothing else."
+
+// overheardPrompt is added when nobody pressed anything: the Pi's own model
+// heard "Desky" in the room and sent what was said around it.
+//
+// Being named is not being spoken to. A wake word has no way to tell "Desky,
+// lights off" from "I told Desky to turn the lights off", or from a Hindi
+// sentence with the same syllables in it, and no threshold on its score will
+// ever separate them. The words do, and Claude is reading the words already —
+// so it decides, in the request that was being made anyway.
+const overheardPrompt = " This time nobody pressed a button. A microphone that is always on heard something " +
+	"like your name, and what follows is everything said around that moment, as speech recognition wrote it " +
+	"down. It does not know your name, so it misspells it — Dusky, Disky, Desk key, Press key, Becky, " +
+	"Jesse — or drops it altogether. This room speaks English, Hindi, and both at once; read all of it the " +
+	"same way, act on a request in either, and reply in English. " +
+	"First decide whether the speaker was talking to you. If all there is is your name, however it came out, " +
+	"or your name and a greeting or \"listen\", you have been called and the request is still coming: call " +
+	"listen and write nothing. If anything is asked for as well, never call listen; do what was asked. With your name in it, they were if they want " +
+	"something of you, said before the name or after it, even something you can't do: \"Desky, lights off\", " +
+	"\"stay dusky, dim the lights\", \"what time is it, Desky\". Without your name, they were only if it is " +
+	"a job you have: the light, an alarm, a reminder, the time, a question of fact. Everything else is the " +
+	"room: people asking each other things, like \"can you pass the water\" or \"did you lock the door\", " +
+	"where \"you\" is one of them; somebody talking about you or about a desk; a video, a song, a fragment " +
+	"with no request in it. " +
+	"If it was the room, or only a \"yeah\" or an \"uh huh\", call not_for_me and write nothing at all. Do not " +
+	"say you can't help, that you didn't catch it, or what you can do, and do not ask what was meant, " +
+	"because nobody asked you. Otherwise ignore whatever else was said around the request and " +
+	"answer only that. " +
+	"Keep \"Sorry, I didn't catch that.\" for when you were clearly called and the request itself is garbled."
+
+// notForMeTool is how Claude declines to answer. A tool rather than an agreed
+// phrase because a phrase has to be matched in free text, and the day it comes
+// back reworded Desky reads it aloud to a room that was not talking to it.
+var notForMeTool = map[string]any{
+	"name": "not_for_me",
+	"description": "Stay silent. Call this, and write no text, when the speech was not addressed to you: " +
+		"people talking to each other, a video or song playing, somebody talking about you rather than to " +
+		"you, words with no request in them, or a request you could only turn down that does not have your " +
+		"name in it.",
+	"input_schema": map[string]any{"type": "object", "properties": map[string]any{}},
+}
+
+// listenTool is for being called with nothing asked yet. onlyCalled settles that
+// for free when Whisper spells the name right. It often doesn't — "Desky" alone
+// has come back as "This key", "just keep" and "デスキー" — and no list keeps up.
+var listenTool = map[string]any{
+	"name": "listen",
+	"description": "Open the microphone for the rest. Call this, and write no text, when somebody said " +
+		"your name, or something that sounds like it, and that is all they said. Never for speech that also " +
+		"asks for something, like \"Press key, dim the light\". Examples: \"Hey Desky\", " +
+		"\"okay dusty\", \"This key.\", \"Desky, listen\", \"Desky suno\".",
+	"input_schema": map[string]any{"type": "object", "properties": map[string]any{}},
+}
+
+// What askClaude reports when overheard speech held no question: it was the
+// room talking, or somebody called and has not said what for.
+var (
+	errNotForMe = errors.New("speech was not addressed to Desky")
+	errCalled   = errors.New("called by name, nothing asked yet")
+)
 
 // askRequest is the body for POST /voice/ask.
 type askRequest struct {
@@ -180,7 +248,7 @@ func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "question is required")
 		return
 	}
-	h.answerQuestion(w, question, false)
+	h.answerQuestion(w, question, "", false)
 }
 
 // answerQuestion runs the thinking -> answered/error state machine for a
@@ -188,19 +256,38 @@ func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
 // as JSON) and Audio (question arrives as speech), so both paths broadcast the
 // same states in the same order.
 //
+// heard is the whole transcript when the microphone woke by itself, and empty
+// when somebody tapped or typed. Only the first has to earn an answer — see
+// overheardPrompt.
+//
 // piIsCaller says whether the device on the other end of this request is the Pi.
 // It decides how a light command gets delivered, and nothing else — see the
 // action block at the end.
-func (h *Handlers) answerQuestion(w http.ResponseWriter, question string, piIsCaller bool) {
+func (h *Handlers) answerQuestion(w http.ResponseWriter, question, heard string, piIsCaller bool) {
 	// Immediately reflect the pending question so the Pi can show "thinking".
-	v, err := h.DB.SetVoiceThinking(question)
+	// Overheard speech is held back until Claude says it was meant for us: the
+	// thinking screen prints the question in large type, and this one may be a
+	// line of somebody else's conversation.
+	pending := question
+	if heard != "" {
+		pending = ""
+	}
+	v, err := h.DB.SetVoiceThinking(pending)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not record question")
 		return
 	}
 	h.broadcastVoice(v)
 
-	answer, action, item, err := askClaude(question)
+	answer, action, item, err := askClaude(question, heard)
+	if errors.Is(err, errNotForMe) {
+		h.goIdle(w)
+		return
+	}
+	if errors.Is(err, errCalled) {
+		h.goListen(w)
+		return
+	}
 	if err != nil {
 		log.Printf("voice: claude call failed: %v", err)
 		// Never leave state stuck on 'thinking'. 'error' shows Byte's error
@@ -257,7 +344,7 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question string, piIsCa
 		}
 	}
 
-	v, err = h.DB.SetVoiceAnswered(answer)
+	v, err = h.DB.SetVoiceAnswered(question, answer)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not record answer")
 		return
@@ -348,22 +435,29 @@ func (h *Handlers) Audio(w http.ResponseWriter, r *http.Request) {
 	// false wake-word trigger, or a question that never came. Not an error
 	// worth Byte's red face, but there is nothing to ask Claude either.
 	if question == "" {
-		if idle, derr := h.DB.SetVoiceIdle(); derr == nil {
-			h.broadcastVoice(idle)
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"state": "idle", "question": ""})
+		h.goIdle(w)
 		return
 	}
 
-	// The wake word rides along in the recording; Claude should only see what
-	// was actually asked.
-	question = stripWakeWord(question)
+	// "name" is the Pi saying its model heard "Desky" in whatever the room was
+	// saying. Anything else — a phone tap, the second recording after "Desky,
+	// listen", a Pi still on older code — was started on purpose, and is
+	// answered the way it always was.
+	heard := ""
+	if r.FormValue("trigger") == "name" {
+		heard = question
+	}
+	question, named := stripWakeWord(question, heard != "")
 
-	// Heard *something*, but not enough to be a question — the wake word alone,
-	// or speech too mangled to use. "Didn't catch that" is the honest answer,
-	// and it costs nothing; guessing costs an API call and a wrong answer
-	// delivered with total confidence.
-	if !hasSubstance(question) {
+	switch triage(question, named, heard != "") {
+	case verdictListen:
+		h.goListen(w)
+		return
+
+	case verdictUnclear:
+		// Heard *something*, but not enough to be a question. "Didn't catch
+		// that" is the honest answer, and it costs nothing; guessing costs an
+		// API call and a wrong answer delivered with total confidence.
 		log.Printf("voice: transcript too thin to answer: %q", question)
 		if errState, derr := h.DB.SetVoiceError(); derr == nil {
 			h.broadcastVoice(errState)
@@ -372,7 +466,63 @@ func (h *Handlers) Audio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.answerQuestion(w, question, true)
+	h.answerQuestion(w, question, heard, true)
+}
+
+// goIdle ends an exchange that never was one: the screen goes back to its
+// widget and the Pi is handed nothing to say.
+func (h *Handlers) goIdle(w http.ResponseWriter) {
+	if idle, derr := h.DB.SetVoiceIdle(); derr == nil {
+		h.broadcastVoice(idle)
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"state": "idle", "question": ""})
+}
+
+// goListen answers "Desky, listen": called, with nothing asked yet. The face
+// stays on listening and the Pi opens the microphone again. That recording does
+// not carry trigger=name, so a quiet room cannot send it round in circles.
+func (h *Handlers) goListen(w http.ResponseWriter) {
+	if v, derr := h.DB.SetVoiceListening(); derr == nil {
+		h.broadcastVoice(v)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"state": "listening", "question": "", "listen": true})
+}
+
+// verdict is what to do with a transcript before any money is spent on it.
+type verdict int
+
+const (
+	verdictAsk     verdict = iota // worth Claude's time
+	verdictListen                 // called by name, nothing asked yet
+	verdictUnclear                // meant for Desky, too mangled to use
+)
+
+// triage sorts a transcript by what can be settled without asking Claude.
+//
+// overheard is true when the Pi woke by itself. Then even a scrap goes to
+// Claude: the model on the Pi is sure it heard the name, so "just keep" is more
+// likely a misspelt "Desky" than noise, and Claude can still say not_for_me.
+func triage(question string, named, overheard bool) verdict {
+	switch {
+	case overheard && named && onlyCalled(question):
+		return verdictListen
+	case overheard, hasSubstance(question):
+		return verdictAsk
+	}
+	return verdictUnclear
+}
+
+// onlyCalled reports whether somebody got Desky's attention and has not said
+// what for: "Desky?", "Desky, listen", "hey Desky, are you there".
+func onlyCalled(s string) bool {
+	switch strings.ToLower(strings.Trim(s, ".,!? ")) {
+	case "", "stay", "day", // "Stay dusky" is how Whisper writes "Hey Desky" here
+		"listen", "listen up", "listen to me", "hey", "hi", "hello", "wake up", "are you there",
+		"you there", "are you listening", "can you hear me", "i have a question", "i need your help",
+		"i need help", "help me", "help":
+		return true
+	}
+	return false
 }
 
 // transcribe forwards the audio to Groq's Whisper endpoint and returns the
@@ -432,7 +582,15 @@ func transcribe(audio io.Reader, filename string) (string, error) {
 // Anchored and deliberately narrow: a looser pattern would eat the start of
 // real questions like "key facts about...".
 var wakeWordPrefix = regexp.MustCompile(
-	`(?i)^[\s,.!?-]*(?:hey|hi|hay|ok|okay)?[\s,.!?-]*desk\s*(?:y|ey|ie|i|key)?[\s,.!?-]*`)
+	`(?i)^[\s,.!?-]*(?:hey|hi|hay|ok|okay)?[\s,.!?-]*desk(?:y|ey|ie|i|\s*key)?\b[\s,.!?-]*`)
+
+// nameAnywhere finds the name wherever it falls — "turn the lights off, Desky".
+// The ending is not optional here: a bare "desk" mid-sentence is furniture. The
+// Hindi half leaves out "देश की", which is how Whisper often writes it and also
+// how everybody says "the country's"; Claude can tell those apart, this cannot.
+// It has no \b because Go only knows ASCII word edges.
+var nameAnywhere = regexp.MustCompile(
+	`(?i)[\s,.!?-]*(?:\b(?:(?:hey|hi|hay|ok|okay)[\s,.!?-]+)?(?:d[aeiu]|t[eu])sk(?:y|ey|ie|i|\s*key)\b|ड[ेैि]?स्?की)[\s,.!?-]*`)
 
 // Floor for what is worth an API call. A real question clears both easily;
 // "key" or "uh huh" does not.
@@ -441,15 +599,27 @@ const (
 	minQuestionWords = 2
 )
 
-// stripWakeWord removes a leading "hey desky" from a transcript. The recording
-// starts PREROLL_SEC before the trigger fires, so the wake word is almost
-// always the first thing Whisper hears — sending it on wastes tokens at best,
-// and when it is the only thing recognised it derails the answer entirely.
-func stripWakeWord(s string) string {
+// stripWakeWord takes the name off a transcript and reports whether it was
+// there. What is left is what was asked, which is what belongs on the screen.
+//
+// anywhere is for recordings the name itself started. Only there can it close
+// the sentence instead of opening it, and then the question is whatever came
+// before. A tapped question is left alone past its first word: "what does dusky
+// mean" is asking about the word, not calling anybody.
+func stripWakeWord(s string, anywhere bool) (string, bool) {
 	if m := wakeWordPrefix.FindString(s); m != "" {
-		s = s[len(m):]
+		return strings.TrimSpace(s[len(m):]), true
 	}
-	return strings.TrimSpace(s)
+	if anywhere {
+		if at := nameAnywhere.FindAllStringIndex(s, -1); at != nil {
+			last := at[len(at)-1]
+			if after := strings.TrimSpace(s[last[1]:]); after != "" {
+				return after, true
+			}
+			return strings.TrimSpace(s[:last[0]]), true
+		}
+	}
+	return strings.TrimSpace(s), false
 }
 
 // hasSubstance reports whether what remains looks like a question rather than
@@ -785,8 +955,17 @@ func parseBulbAction(raw json.RawMessage) (*bulbAction, error) {
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, refuse(vague, "set_light input not valid JSON: %w", err)
 	}
+	// "on" is required by the schema and Haiku leaves it out anyway: "dim the
+	// lights" came back as a bare brightness in most live runs, and refusing it
+	// meant the light never moved. A brightness or a colour is only ever asked of
+	// a light that should be lit, so it settles the question. A call with nothing
+	// in it still settles nothing.
 	if in.On == nil {
-		return nil, refuse(vague, `set_light called without "on"`)
+		if in.Brightness == nil && in.Scene == "" && in.RGB == nil && in.Temp == nil {
+			return nil, refuse(vague, "set_light called with nothing to set")
+		}
+		on := true
+		in.On = &on
 	}
 
 	// sceneId, rgb and temp all set the bulb's colour mode, and the firmware has
@@ -1333,7 +1512,12 @@ type contentBlock struct {
 // serve the rare command, while the tool schema rides along in a request that
 // was already being made. It also gets the number extraction for free —
 // "dim to about a third" is not a regex.
-func askClaude(question string) (string, *bulbAction, *scheduledSpec, error) {
+//
+// heard, when set, is everything the microphone caught after waking by itself.
+// Claude reads that instead of the question and may come back with errNotForMe
+// or errCalled: whether it was being spoken to is one more intent, decided in the same request
+// for the same reason.
+func askClaude(question, heard string) (string, *bulbAction, *scheduledSpec, error) {
 	apiKey := os.Getenv("ANTHROPIC_API_KEY")
 	if apiKey == "" {
 		return "", nil, nil, fmt.Errorf("ANTHROPIC_API_KEY not configured")
@@ -1346,8 +1530,42 @@ func askClaude(question string) (string, *bulbAction, *scheduledSpec, error) {
 	system := voiceSystemPrompt + " The current time is " +
 		time.Now().In(istLocation).Format("Monday 2 January 2006, 15:04") + " IST."
 
+	content := question
+	tools := []map[string]any{
+		// allowed_callers is not optional here. Left unset, web_search defaults
+		// to permitting programmatic callers, and Haiku 4.5 does not support
+		// programmatic tool calling at all — every Haiku request 400s before it
+		// starts ("does not support programmatic tool calling"). "direct" is
+		// what this code actually uses: the model calls the tool itself and we
+		// resume the pause_turn.
+		{"type": "web_search_20260209", "name": "web_search",
+			"allowed_callers": []string{"direct"}},
+		// Plain client-side tools, unlike web_search above: Claude hands us the
+		// arguments and we act on them ourselves, so there is no allowed_callers
+		// restriction to work around.
+		lightTool,
+		alarmTool,
+		reminderTool,
+	}
+	if heard != "" {
+		system += overheardPrompt
+		// Left to find that out alone, Haiku takes the "you" in "did you lock the
+		// door" for itself and explains that it has no hands.
+		if _, named := stripWakeWord(heard, true); !named {
+			system += " Your name did not come through this time, so this is most likely one person talking to " +
+				"another. Call not_for_me unless it asks for the light, an alarm, a reminder, the time or a fact, or is " +
+				"only a word or two that sound like your name."
+		}
+		// Quoted, not handed over bare: a user message reads as addressed to
+		// Claude by its very position, which is the one thing not known here.
+		content = fmt.Sprintf("The microphone overheard: %q", heard)
+		tools = append(tools, notForMeTool, listenTool)
+	} else {
+		system += tappedPrompt
+	}
+
 	messages := []map[string]any{
-		{"role": "user", "content": question},
+		{"role": "user", "content": content},
 	}
 	client := &http.Client{Timeout: 60 * time.Second}
 	// Fixed for the whole exchange, continuations included: switching models
@@ -1367,22 +1585,7 @@ func askClaude(question string) (string, *bulbAction, *scheduledSpec, error) {
 			"max_tokens": voiceMaxTokens,
 			"system":     system,
 			"messages":   messages,
-			"tools": []map[string]any{
-				// allowed_callers is not optional here. Left unset, web_search
-				// defaults to permitting programmatic callers, and Haiku 4.5 does
-				// not support programmatic tool calling at all — every Haiku
-				// request 400s before it starts ("does not support programmatic
-				// tool calling"). "direct" is what this code actually uses: the
-				// model calls the tool itself and we resume the pause_turn.
-				{"type": "web_search_20260209", "name": "web_search",
-					"allowed_callers": []string{"direct"}},
-				// Plain client-side tools, unlike web_search above: Claude hands
-				// us the arguments and we act on them ourselves, so there is no
-				// allowed_callers restriction to work around.
-				lightTool,
-				alarmTool,
-				reminderTool,
-			},
+			"tools":      tools,
 		})
 		if err != nil {
 			return "", nil, nil, fmt.Errorf("marshal request: %w", err)
@@ -1425,6 +1628,15 @@ func askClaude(question string) (string, *bulbAction, *scheduledSpec, error) {
 			if b.Type == "web_search_tool_result" || (b.Type == "server_tool_use" && b.Name == "web_search") {
 				searchUsed = true
 			}
+			// Checked here, ahead of every other tool, so it wins a turn that also
+			// moved the light: a lamp that answers a conversation it was not part
+			// of is the failure this tool exists to prevent. What was said is left
+			// out of the log, because it was not said to us.
+			if b.Type == "tool_use" && b.Name == "not_for_me" {
+				log.Printf("voice usage | model: %s | not addressed to Desky, staying silent | input_tokens: %d | output_tokens: %d",
+					model, inputTokens, outputTokens)
+				return "", nil, nil, errNotForMe
+			}
 		}
 
 		if parsed.StopReason == "pause_turn" {
@@ -1444,11 +1656,14 @@ func askClaude(question string) (string, *bulbAction, *scheduledSpec, error) {
 		// turn could add. We take the arguments and go.
 		var action *bulbAction
 		var item *scheduledSpec
+		called := false
 		for _, b := range blocks {
 			if b.Type != "tool_use" {
 				continue
 			}
 			switch b.Name {
+			case "listen":
+				called = true
 			case "set_light":
 				a, perr := parseBulbAction(b.Input)
 				if perr != nil {
@@ -1472,6 +1687,14 @@ func askClaude(question string) (string, *bulbAction, *scheduledSpec, error) {
 				}
 				item = s
 			}
+		}
+
+		// Only when nothing else was asked for. Claude sometimes calls listen next
+		// to set_light, and then the request has already arrived.
+		if called && action == nil && item == nil {
+			log.Printf("voice usage | model: %s | called by name, listening for the rest | input_tokens: %d | output_tokens: %d",
+				model, inputTokens, outputTokens)
+			return "", nil, nil, errCalled
 		}
 
 		var sb strings.Builder
