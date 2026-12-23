@@ -18,7 +18,7 @@ import (
 // ("dusky", off a mis-transcribed wake word) rather than as a brightness. The
 // three tests below sit at increasing distance from that bug: the first pins the
 // shape a brightness-only call must have, the second guards the prompt text that
-// steers Claude towards it, and only the third — which needs a real API call —
+// steers the model towards it, and only the third — which needs a real API call —
 // can actually observe the routing decision that broke.
 
 // A brightness-only request must not carry a colour mode. Nothing in
@@ -41,7 +41,7 @@ func TestBrightnessOnlyStaysBrightnessOnly(t *testing.T) {
 
 // The routing rules live in prompt text, which no amount of Go can verify is
 // *effective* — but it can verify the text is still there. Trimming the tool
-// description is a silent regression otherwise: nothing fails, Claude just
+// description is a silent regression otherwise: nothing fails, the model just
 // starts guessing again.
 func TestLightToolExplainsBrightnessVsScene(t *testing.T) {
 	desc, _ := lightTool["description"].(string)
@@ -84,7 +84,7 @@ func TestLightToolExplainsBrightnessVsScene(t *testing.T) {
 }
 
 // The only test here that could have caught the reported bug, because the
-// decision it checks happens inside Claude and not in this package. Costs real
+// decision it checks happens inside the model and not in this package. Costs real
 // tokens, so it is off unless switched on deliberately:
 //
 //	DESKY_LIVE_TEST=1 go test -run TestLiveToolRouting -v ./internal/handlers/
@@ -116,18 +116,18 @@ func TestLiveToolRouting(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			// "dusky" only ever reaches Claude out of a recording the name
+			// "dusky" only ever reaches the model out of a recording the name
 			// started, and there it is told that is how its name gets spelled.
 			heard := ""
 			if strings.Contains(tt.ask, "dusky") {
 				heard = tt.ask
 			}
-			_, action, _, err := askClaude(tt.ask, heard, "")
+			_, action, _, err := askModel(tt.ask, heard, "")
 			if err != nil {
-				t.Fatalf("askClaude(%q): %v", tt.ask, err)
+				t.Fatalf("askModel(%q): %v", tt.ask, err)
 			}
 			if action == nil {
-				t.Fatalf("askClaude(%q) produced no action at all", tt.ask)
+				t.Fatalf("askModel(%q) produced no action at all", tt.ask)
 			}
 			if _, ok := action.Params[tt.wantKey]; !ok {
 				t.Errorf("%q: want %s in params, got %v", tt.ask, tt.wantKey, action.Params)
@@ -142,7 +142,7 @@ func TestLiveToolRouting(t *testing.T) {
 }
 
 // The half of the wake word no model on the Pi can do: telling "Desky, lights
-// off" from talk that merely has the name in it. Also decided inside Claude, so
+// off" from talk that merely has the name in it. Also decided inside the model, so
 // also live:
 //
 //	DESKY_LIVE_TEST=1 go test -run TestLiveAddressee -v ./internal/handlers/
@@ -186,9 +186,9 @@ func TestLiveAddressee(t *testing.T) {
 		t.Run(tt.heard, func(t *testing.T) {
 			t.Parallel()
 			question, _ := stripWakeWord(tt.heard, true)
-			answer, action, item, err := askClaude(question, tt.heard, "")
+			answer, action, item, err := askModel(question, tt.heard, "")
 			if err != nil && !errors.Is(err, errNotForMe) {
-				t.Fatalf("askClaude: %v", err) // errCalled too: every line here asks for something or nothing
+				t.Fatalf("askModel: %v", err) // errCalled too: every line here asks for something or nothing
 			}
 			if got := err == nil; got != tt.forUs {
 				t.Errorf("answered = %v, want %v (said %q, action %v, item %v)", got, tt.forUs, answer, action, item)
@@ -219,14 +219,35 @@ func TestLiveCalled(t *testing.T) {
 		t.Run(tt.heard, func(t *testing.T) {
 			t.Parallel()
 			question, _ := stripWakeWord(tt.heard, true)
-			if answer, _, _, err := askClaude(question, tt.heard, ""); !errors.Is(err, tt.want) {
+			if answer, _, _, err := askModel(question, tt.heard, ""); !errors.Is(err, tt.want) {
 				t.Errorf("got %v, want %v (said %q)", err, tt.want, answer)
 			}
 		})
 	}
 }
 
-// Claude's tool input reaches hardware, so it is validated like any other
+// TestLiveAnswers is one question per kind of answer: recall, a web search, and
+// an explanation. They are read aloud, and a model that has just read web pages
+// likes to answer with bold text and links.
+func TestLiveAnswers(t *testing.T) {
+	if os.Getenv("DESKY_LIVE_TEST") == "" || os.Getenv("ANTHROPIC_API_KEY") == "" {
+		t.Skip("set DESKY_LIVE_TEST=1 and ANTHROPIC_API_KEY to run (costs real tokens)")
+	}
+	for _, q := range []string{"who wrote dune", "what is the weather in delhi today", "why is the sky blue"} {
+		t.Run(q, func(t *testing.T) {
+			t.Parallel()
+			answer, _, _, err := askModel(q, "", "")
+			if err != nil {
+				t.Fatalf("askModel: %v", err)
+			}
+			if strings.ContainsAny(answer, "*#[") || strings.Contains(answer, "http") || len(answer) > 600 {
+				t.Errorf("not fit to be read aloud: %q", answer)
+			}
+		})
+	}
+}
+
+// The model's tool input reaches hardware, so it is validated like any other
 // untrusted input. A wrong number here does not return a wrong answer — it sends
 // a UDP packet to a bulb. The Pi forwards params blind, which makes this the
 // only place a bad one can still be stopped.
@@ -256,7 +277,7 @@ func TestParseBulbAction(t *testing.T) {
 		{"scene by name", `{"on":true,"scene":"cozy"}`, map[string]any{"state": true, "sceneId": 6}},
 		{"first scene", `{"on":true,"scene":"ocean"}`, map[string]any{"state": true, "sceneId": 1}},
 		{"last scene", `{"on":true,"scene":"steampunk"}`, map[string]any{"state": true, "sceneId": 32}},
-		// The enum constrains Claude but does not bind it.
+		// The enum constrains the model but does not bind it.
 		{"scene name case and space forgiven", `{"on":true,"scene":" Mojito "}`, map[string]any{"state": true, "sceneId": 25}},
 		// Multi-word names are the ones most likely to come back reworded, so
 		// pin one exactly.
@@ -463,7 +484,7 @@ func TestBulbParamKeysAreKnownToThePi(t *testing.T) {
 	}
 }
 
-// Claude picks a scene by name out of the enum, so the names it is offered and
+// The model picks a scene by name out of the enum, so the names it is offered and
 // the ids it gets back have to stay in step. An entry inserted in the wrong place
 // silently shifts every scene after it.
 func TestSceneTable(t *testing.T) {
@@ -491,7 +512,7 @@ func TestSceneTable(t *testing.T) {
 }
 
 // Whisper answers a silent clip with a confident stock phrase rather than an
-// empty string, so a false wake-word trigger would otherwise reach Claude as a
+// empty string, so a false wake-word trigger would otherwise reach the model as a
 // real question and Byte would answer something nobody asked.
 func TestCleanTranscript(t *testing.T) {
 	tests := []struct {
@@ -565,7 +586,7 @@ func TestStripWakeWord(t *testing.T) {
 	}
 }
 
-// What gets settled before Claude is asked anything. The two that matter most
+// What gets settled before the model is asked anything. The two that matter most
 // are opposites: "Desky, listen" must not come back as an error, and "yeah" from
 // across the room must not come back as anything.
 func TestTriage(t *testing.T) {
@@ -581,7 +602,7 @@ func TestTriage(t *testing.T) {
 		{"are you there", "Hey Desky, are you there?", true, verdictListen},
 		{"one word command", "Desky, stop.", true, verdictAsk},
 		{"command", "Desky, turn on the lights.", true, verdictAsk},
-		{"name lost, sentence is for Claude to judge", "Press key, brighten the light.", true, verdictAsk},
+		{"name lost, sentence is for the model to judge", "Press key, brighten the light.", true, verdictAsk},
 		{"a scrap may be the name misspelt", "just keep", true, verdictAsk},
 		{"called, as Whisper writes it here", "Stay dusky.", true, verdictListen},
 		{"called, heard as dusty", "Hey Dusty.", true, verdictListen},
@@ -607,7 +628,7 @@ func TestTriage(t *testing.T) {
 }
 
 // Whisper answers unintelligible audio with confident nonsense rather than an
-// error, so without a floor Claude answers a question nobody asked.
+// error, so without a floor the model answers a question nobody asked.
 func TestHasSubstance(t *testing.T) {
 	tests := []struct {
 		name string
@@ -639,7 +660,7 @@ func TestHasSubstance(t *testing.T) {
 
 // --- Alarms ---
 
-// The split that matters for alarms: Claude turns language into a clock time,
+// The split that matters for alarms: the model turns language into a clock time,
 // and Go turns a clock time into a date. These test the second half, because it
 // is the half that must never be wrong — an alarm on the wrong day is worse than
 // no alarm, and unlike a misheard question nobody finds out until it is too late.
@@ -667,7 +688,7 @@ func TestParseAlarm(t *testing.T) {
 		{"every day", `{"time":"07:00","days":["sunday","monday","tuesday","wednesday","thursday","friday","saturday"]}`,
 			7, 0, everyDayMask, ""},
 		{"weekend", `{"time":"09:00","days":["saturday","sunday"]}`, 9, 0, weekendMask, ""},
-		// The enum constrains Claude without binding it; these turn up anyway.
+		// The enum constrains the model without binding it; these turn up anyway.
 		{"abbreviations", `{"time":"07:00","days":["mon","wed","fri"]}`, 7, 0, 0b0101010, ""},
 		{"mixed case", `{"time":"07:00","days":["Monday"," TUESDAY "]}`, 7, 0, 0b0000110, ""},
 		{"empty days is one-off", `{"time":"07:00","days":[]}`, 7, 0, 0, ""},
@@ -846,7 +867,7 @@ func TestConfirmAlarm(t *testing.T) {
 
 // Prompt text again, same reasoning as TestLightToolExplainsBrightnessVsScene:
 // Go cannot check that the wording works, only that it is still there. The rule
-// it guards is the one the whole design rests on — Claude does the language, Go
+// it guards is the one the whole design rests on — the model does the language, Go
 // does the calendar — and losing it means relative phrases start arriving in a
 // field that only parses HH:MM.
 func TestAlarmToolDescribesAbsoluteTime(t *testing.T) {

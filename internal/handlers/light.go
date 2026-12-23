@@ -10,7 +10,7 @@ import (
 
 // SetLight handles POST /api/light: the phone changing the desk lamp.
 //
-// The body is the same shape as Claude's set_light tool input —
+// The body is the same shape as the model's set_light tool input —
 // {"on":true,"brightness":40,"scene":"cozy"} — and it goes through the very
 // same parseBulbAction. That is the point: the Pi forwards setPilot params to
 // the bulb untouched, which is only safe because every key in them was written
@@ -18,7 +18,7 @@ import (
 // dictionary to a device on the LAN; accepting intent and rebuilding them keeps
 // one validator for both callers.
 //
-// Unlike the assistant's path, the action does not ride the response. Claude's
+// Unlike the assistant's path, the action does not ride the response. The model's
 // does because the Pi is the caller there and can act on it; here the caller is
 // a phone that cannot reach the bulb, so this goes out over the SSE hub to the
 // device that can.

@@ -19,42 +19,6 @@ import (
 	"desky/internal/db"
 )
 
-// The two Claude models backing "Hey Desky". No other Claude usage exists in
-// this codebase, so this is the single source of truth.
-//
-// Haiku is the default because the questions a desk display actually gets are
-// mostly recall — a definition, a date, a conversion — and it answers those as
-// well as Sonnet for a fraction of the cost and latency, which is audible when
-// the answer is also being read aloud. pickModel escalates the rest.
-const (
-	voiceModelFast  = "claude-haiku-4-5-20251001"
-	voiceModelSmart = "claude-sonnet-4-6"
-)
-
-// Questions whose answer changes with the clock. These need a web search, and a
-// search turn is exactly where the cheap model is a false economy: it has to
-// pick the query, read the results and summarise, and a wrong query wastes the
-// whole round trip.
-//
-// Bare years match too ("who won in 2019"): a dated question is answered from
-// the training set, but which side of the cutoff it falls on is not something
-// this regex can know, so it escalates.
-var voiceTimeSensitive = regexp.MustCompile(`(?i)\b(today|tonight|tomorrow|yesterday|now|currently|current|latest|recent|recently|news|headline|price|prices|cost|stock|stocks|market|score|scores|standings|weather|forecast|temperature|rain|traffic|open|closed|release[ds]?|launch(ed|ing)?|update[ds]?|version|who won|winner|live|this (week|month|year|morning|evening)|last (week|month|year|night)|20[2-9]\d)\b`)
-
-// Questions that need reasoning rather than recall: a comparison, a
-// justification, arithmetic, or advice weighing more than one thing.
-var voiceNeedsThinking = regexp.MustCompile(`(?i)(\bwhy\b|\bhow (do|does|did|can|could|would|should|might)\b|\bexplain\b|\bcompare\b|\bcomparison\b|\bdifference between\b|\bversus\b|\bvs\.?|\bpros and cons\b|\btrade-?offs?\b|\bshould i\b|\bwhich (is|one) (is )?(better|best|faster|cheaper|safer)\b|\bcalculate\b|\bsolve\b|\bconvert\b|\bhow many\b|\bhow much\b|\bstep by step\b|\bwhat if\b|\bwrite\b|\bplan\b)`)
-
-// pickModel routes a question to the cheapest model that can answer it well.
-// Deliberately biased toward Haiku: an unmatched question is plain recall,
-// which is the case Haiku exists for.
-func pickModel(question string) string {
-	if voiceTimeSensitive.MatchString(question) || voiceNeedsThinking.MatchString(question) {
-		return voiceModelSmart
-	}
-	return voiceModelFast
-}
-
 // How long each transient state lingers before the reaper flips it back to
 // 'idle' and the screen reverts to its normally configured widget. An answer
 // stays up long enough to read; an error clears fast; 'listening' only needs a
@@ -65,13 +29,7 @@ const (
 	voiceListenTimeout  = 20 // seconds in 'listening' with no follow-up
 )
 
-// voiceMaxTokens caps output per API leg. A 2-4 sentence answer needs ~150,
-// but when the model searches, its search queries share the same budget and a
-// 150 cap truncates the leg before any answer text is written. Billing is by
-// actual tokens used, so the headroom is free for the common short answer.
-const voiceMaxTokens = 400
-
-// voiceSystemPrompt constrains Claude's answer to plain text suitable for a
+// voiceSystemPrompt constrains the model's answer to plain text suitable for a
 // 240x320 screen and text-to-speech: no markdown, short, no data-freshness
 // disclaimers unless relevant.
 const voiceSystemPrompt = "You are Desky, a voice assistant on a small desk display. " +
@@ -111,7 +69,7 @@ const voiceSystemPrompt = "You are Desky, a voice assistant on a small desk disp
 
 // tappedPrompt is for a recording somebody started on purpose, and for typing.
 // Overheard speech must not see it: told to say "Sorry, I didn't catch that." to
-// anything garbled, Claude says it aloud to a room that was not talking to it.
+// anything garbled, the model says it aloud to a room that was not talking to it.
 const tappedPrompt = " The question reaches you through speech recognition on a desk microphone, so it is sometimes room " +
 	"noise turned into words, someone else talking, another language, or half a sentence. If it does not " +
 	"read as something said to you, do not ask for context, guess at what was meant, or list what you can " +
@@ -123,7 +81,7 @@ const tappedPrompt = " The question reaches you through speech recognition on a 
 // Being named is not being spoken to. A wake word has no way to tell "Desky,
 // lights off" from "I told Desky to turn the lights off", or from a Hindi
 // sentence with the same syllables in it, and no threshold on its score will
-// ever separate them. The words do, and Claude is reading the words already —
+// ever separate them. The words do, and the model is reading the words already —
 // so it decides, in the request that was being made anyway.
 const overheardPrompt = " This time nobody pressed a button. A microphone that is always on heard something " +
 	"like your name, and what follows is everything said around that moment, as speech recognition wrote it " +
@@ -145,7 +103,7 @@ const overheardPrompt = " This time nobody pressed a button. A microphone that i
 	"answer only that. " +
 	"Keep \"Sorry, I didn't catch that.\" for when you were clearly called and the request itself is garbled."
 
-// notForMeTool is how Claude declines to answer. A tool rather than an agreed
+// notForMeTool is how the model declines to answer. A tool rather than an agreed
 // phrase because a phrase has to be matched in free text, and the day it comes
 // back reworded Desky reads it aloud to a room that was not talking to it.
 var notForMeTool = map[string]any{
@@ -169,7 +127,7 @@ var listenTool = map[string]any{
 	"input_schema": map[string]any{"type": "object", "properties": map[string]any{}},
 }
 
-// What askClaude reports when overheard speech held no question: it was the
+// What askModel reports when overheard speech held no question: it was the
 // room talking, or somebody called and has not said what for.
 var (
 	errNotForMe = errors.New("speech was not addressed to Desky")
@@ -234,7 +192,7 @@ func (h *Handlers) Trigger(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"state": v.State, "trigger": nonce})
 }
 
-// Ask handles POST /voice/ask: records the question as 'thinking', calls Claude
+// Ask handles POST /voice/ask: records the question as 'thinking', calls the model
 // with web search enabled synchronously, then records the answer as 'answered'.
 // Each state change is broadcast over SSE.
 func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +223,7 @@ func (h *Handlers) Ask(w http.ResponseWriter, r *http.Request) {
 // action block at the end.
 func (h *Handlers) answerQuestion(w http.ResponseWriter, question, heard, taught string, piIsCaller bool) {
 	// Immediately reflect the pending question so the Pi can show "thinking".
-	// Overheard speech is held back until Claude says it was meant for us: the
+	// Overheard speech is held back until the model says it was meant for us: the
 	// thinking screen prints the question in large type, and this one may be a
 	// line of somebody else's conversation.
 	pending := question
@@ -279,7 +237,7 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question, heard, taught
 	}
 	h.broadcastVoice(v)
 
-	answer, action, item, err := askClaude(question, heard, taught)
+	answer, action, item, err := askModel(question, heard, taught)
 	if errors.Is(err, errNotForMe) {
 		h.goIdle(w)
 		return
@@ -289,7 +247,7 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question, heard, taught
 		return
 	}
 	if err != nil {
-		log.Printf("voice: claude call failed: %v", err)
+		log.Printf("voice: model call failed: %v", err)
 		// Never leave state stuck on 'thinking'. 'error' shows Byte's error
 		// face; the reaper clears it back to 'idle' a few seconds later.
 		if errState, derr := h.DB.SetVoiceError(); derr == nil {
@@ -314,7 +272,7 @@ func (h *Handlers) answerQuestion(w http.ResponseWriter, question, heard, taught
 		return
 	}
 
-	// An alarm or reminder is stored here rather than inside askClaude, which has
+	// An alarm or reminder is stored here rather than inside askModel, which has
 	// no database handle: that function parses and validates, this one writes.
 	// The spoken confirmation is read back off the stored row, so what Desky says
 	// is what was actually saved.
@@ -433,7 +391,7 @@ func (h *Handlers) Audio(w http.ResponseWriter, r *http.Request) {
 
 	// Whisper returns "" or filler for a recording that caught no speech — a
 	// false wake-word trigger, or a question that never came. Not an error
-	// worth Byte's red face, but there is nothing to ask Claude either.
+	// worth Byte's red face, but there is nothing to ask the model either.
 	if question == "" {
 		h.goIdle(w)
 		return
@@ -492,16 +450,16 @@ func (h *Handlers) goListen(w http.ResponseWriter) {
 type verdict int
 
 const (
-	verdictAsk     verdict = iota // worth Claude's time
+	verdictAsk     verdict = iota // worth the model's time
 	verdictListen                 // called by name, nothing asked yet
 	verdictUnclear                // meant for Desky, too mangled to use
 )
 
-// triage sorts a transcript by what can be settled without asking Claude.
+// triage sorts a transcript by what can be settled without asking the model.
 //
 // overheard is true when the Pi woke by itself. Then even a scrap goes to
-// Claude: the model on the Pi is sure it heard the name, so "just keep" is more
-// likely a misspelt "Desky" than noise, and Claude can still say not_for_me.
+// the model: the wake model on the Pi is sure it heard the name, so "just keep" is more
+// likely a misspelt "Desky" than noise, and the model can still say not_for_me.
 func triage(question string, named, overheard bool) verdict {
 	switch {
 	case overheard && named && onlyCalled(question):
@@ -587,7 +545,7 @@ var wakeWordPrefix = regexp.MustCompile(
 // nameAnywhere finds the name wherever it falls — "turn the lights off, Desky".
 // The ending is not optional here: a bare "desk" mid-sentence is furniture. The
 // Hindi half leaves out "देश की", which is how Whisper often writes it and also
-// how everybody says "the country's"; Claude can tell those apart, this cannot.
+// how everybody says "the country's"; the model can tell those apart, this cannot.
 // It has no \b because Go only knows ASCII word edges. "Dusty" is how
 // "Hey Desky" comes back from this desk, but alone it is a word about shelves.
 var nameAnywhere = regexp.MustCompile(
@@ -625,7 +583,7 @@ func stripWakeWord(s string, anywhere bool) (string, bool) {
 
 // hasSubstance reports whether what remains looks like a question rather than
 // mangled noise. Whisper never errors on bad audio — it returns confident
-// nonsense, which Claude then answers at length on entirely the wrong topic.
+// nonsense, which the model then answers at length on entirely the wrong topic.
 //
 // This is a floor, not a filter: it catches empty and near-empty transcripts,
 // not every garbled one. Badly mangled speech that is merely long enough still
@@ -639,7 +597,7 @@ func hasSubstance(s string) bool {
 
 // cleanTranscript trims the transcript and drops the handful of stock phrases
 // Whisper emits for silence. Without this a false trigger sends "Thank you." to
-// Claude and Byte answers a question nobody asked.
+// the model and Byte answers a question nobody asked.
 func cleanTranscript(s string) string {
 	s = strings.TrimSpace(s)
 	switch strings.ToLower(strings.Trim(s, ".!? ")) {
@@ -785,7 +743,7 @@ func synthesize(text, apiKey string) ([]byte, int, error) {
 // The 32 scenes the bulb ships with, in firmware order — sceneId is a name's
 // index here plus one.
 //
-// Claude is given the names and never the numbers. It will not reliably recall
+// The model is given the names and never the numbers. It will not reliably recall
 // that Mojito is 25, but it picks "mojito" out of an enum every time, and it
 // maps "something tropical" onto that name without being told how. The numbers
 // stay here, where they can be checked.
@@ -810,7 +768,7 @@ const (
 )
 
 // setPilotMethod is the only WiZ method in scope. It is a constant rather than
-// anything Claude can influence — the Pi forwards `method` blind, so this is the
+// anything the model can influence — the Pi forwards `method` blind, so this is the
 // one place it can be decided.
 const setPilotMethod = "setPilot"
 
@@ -887,7 +845,7 @@ var lightTool = map[string]any{
 //
 // Params are WiZ's own setPilot arguments, so light.py forwards them untouched
 // instead of translating a second time. Every key in there was written by this
-// file and none was copied out of Claude's tool input — that is the whole reason
+// file and none was copied out of the model's tool input — that is the whole reason
 // the Pi can afford to be a dumb pass-through. Validation happens once, here, on
 // the side of the wire that can still refuse.
 type bulbAction struct {
@@ -898,7 +856,7 @@ type bulbAction struct {
 	Params map[string]any `json:"params"`
 }
 
-// setLightInput is Claude's tool input. Pointers where absence is meaningful:
+// setLightInput is the model's tool input. Pointers where absence is meaningful:
 // "no brightness given" and "brightness 0" are opposite instructions, and a
 // plain int cannot tell them apart.
 type setLightInput struct {
@@ -929,7 +887,7 @@ func refuse(spoken, format string, args ...any) *actionError {
 }
 
 // sceneID maps a scene name to its firmware id, or 0 if there is no such scene.
-// Case and surrounding space are forgiven: the enum constrains Claude but does
+// Case and surrounding space are forgiven: the enum constrains the model but does
 // not bind it, and "Cozy" comes back for a listing of "cozy" often enough to be
 // worth one ToLower.
 func sceneID(name string) int {
@@ -942,7 +900,7 @@ func sceneID(name string) int {
 	return 0
 }
 
-// parseBulbAction validates Claude's set_light call and builds the setPilot
+// parseBulbAction validates the model's set_light call and builds the setPilot
 // params from it.
 //
 // Model output is checked here like any other untrusted input: it is usually
@@ -1057,7 +1015,7 @@ func capitalize(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-// confirmBulb is the spoken reply for an action Claude performed without saying
+// confirmBulb is the spoken reply for an action the model performed without saying
 // anything. A tool_use turn often carries no text block at all, and the Pi
 // speaks whatever lands in `answer` — an empty one changes the light in silence,
 // which reads as a failure to whoever asked.
@@ -1098,7 +1056,7 @@ func confirmBulb(a *bulbAction) string {
 
 // --- Alarms ---
 
-// The weekday names Claude may use, in time.Weekday order so an index here is
+// The weekday names the model may use, in time.Weekday order so an index here is
 // already the bit position in the stored mask.
 var alarmDayNames = []string{
 	"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
@@ -1168,7 +1126,7 @@ var alarmTool = map[string]any{
 	},
 }
 
-// setAlarmInput is Claude's tool input, before any of it is trusted.
+// setAlarmInput is the model's tool input, before any of it is trusted.
 type setAlarmInput struct {
 	Time  string   `json:"time"`
 	Days  []string `json:"days"`
@@ -1204,7 +1162,7 @@ type scheduledSpec struct {
 // perfectly clear.
 var clockTime = regexp.MustCompile(`^(\d{1,2}):(\d{2})(?::\d{2})?$`)
 
-// parseAlarm validates Claude's set_alarm call.
+// parseAlarm validates the model's set_alarm call.
 //
 // Same posture as parseBulbAction: model output is untrusted input, and the
 // half of this that must not be wrong — which day a rule lands on — is not here
@@ -1231,7 +1189,7 @@ func parseAlarm(raw json.RawMessage) (*scheduledSpec, error) {
 		d = strings.ToLower(strings.TrimSpace(d))
 		i := -1
 		for j, name := range alarmDayNames {
-			// Abbreviations too: the enum constrains Claude without binding it,
+			// Abbreviations too: the enum constrains the model without binding it,
 			// and "mon" for "monday" is not worth failing an alarm over.
 			if name == d || (len(d) == 3 && strings.HasPrefix(name, d)) {
 				i = j
@@ -1297,7 +1255,7 @@ func spokenDays(mask int) string {
 	return " on " + strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 }
 
-// confirmItem is the spoken reply for an alarm or reminder Claude set without
+// confirmItem is the spoken reply for an alarm or reminder the model set without
 // saying anything, for the same reason confirmBulb exists: a tool_use turn often
 // carries no text block at all, and the Pi speaks whatever lands in `answer`.
 //
@@ -1363,18 +1321,18 @@ var reminderTool = map[string]any{
 	},
 }
 
-// setReminderInput is Claude's tool input, before any of it is trusted.
+// setReminderInput is the model's tool input, before any of it is trusted.
 type setReminderInput struct {
 	Text      string `json:"text"`
 	InMinutes *int   `json:"in_minutes"`
 	Time      string `json:"time"`
 }
 
-// parseReminder validates Claude's set_reminder call and resolves it to a clock
+// parseReminder validates the model's set_reminder call and resolves it to a clock
 // time.
 //
 // A relative offset is resolved here, against the server's clock, rather than
-// asked of Claude as an HH:MM. Going through a clock time throws the date away:
+// asked of the model as an HH:MM. Going through a clock time throws the date away:
 // "in twenty hours" would come back as a time of day, and nextOccurrence would
 // then land it on whichever day that reading comes round next — usually the
 // wrong one. Adding minutes to now cannot make that mistake.
@@ -1478,35 +1436,11 @@ func (h *Handlers) VoiceIdleLoop() {
 	}
 }
 
-// --- Anthropic API ---
+// --- Asking the model ---
 
-type anthropicResponse struct {
-	Content    json.RawMessage `json:"content"`
-	StopReason string          `json:"stop_reason"`
-	Usage      struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-	} `json:"usage"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
-}
-
-// contentBlock covers the block types we care about: "text" for the answer,
-// "server_tool_use" / "web_search_tool_result" for detecting an actual search,
-// and "tool_use" for a set_light call, whose arguments arrive in Input.
-type contentBlock struct {
-	Type  string          `json:"type"`
-	Text  string          `json:"text"`
-	Name  string          `json:"name"`
-	Input json.RawMessage `json:"input"`
-}
-
-// askClaude sends the question to the Anthropic Messages API with the web
-// search and set_light tools enabled, and returns the concatenated text answer
-// plus a light action when Claude decided the question was really a command. It
-// follows pause_turn continuations so a web search that hits the server-tool
-// loop limit still resolves to a final answer.
+// askModel sends the question to the model with the web search and set_light
+// tools enabled, and returns the concatenated text answer
+// plus a light action when the model decided the question was really a command.
 //
 // Intent classification lives here rather than in a cheap pass of its own: a
 // separate classifier would spend a round trip on every ordinary question to
@@ -1515,43 +1449,17 @@ type contentBlock struct {
 // "dim to about a third" is not a regex.
 //
 // heard, when set, is everything the microphone caught after waking by itself.
-// Claude reads that instead of the question and may come back with errNotForMe
-// or errCalled: whether it was being spoken to is one more intent, decided in the same request
-// for the same reason.
-func askClaude(question, heard, taught string) (string, *bulbAction, *scheduledSpec, error) {
-	apiKey := os.Getenv("ANTHROPIC_API_KEY")
-	if apiKey == "" {
-		return "", nil, nil, fmt.Errorf("ANTHROPIC_API_KEY not configured")
-	}
-
-	// Claude has no clock, and set_alarm needs one: "in twenty minutes" cannot be
-	// resolved without knowing what time it is now. Appended per request rather
-	// than baked into the const for the obvious reason, and it improves ordinary
-	// answers too — "what time is it" no longer needs a web search.
-	system := voiceSystemPrompt + " The current time is " +
-		time.Now().In(istLocation).Format("Monday 2 January 2006, 15:04") + " IST."
-
+// The model reads that instead of the question and may come back with
+// errNotForMe or errCalled: whether it was being spoken to is one more intent,
+// decided in the same request for the same reason.
+func askModel(question, heard, taught string) (string, *bulbAction, *scheduledSpec, error) {
+	system := voiceSystemPrompt
 	content := question
-	tools := []map[string]any{
-		// allowed_callers is not optional here. Left unset, web_search defaults
-		// to permitting programmatic callers, and Haiku 4.5 does not support
-		// programmatic tool calling at all — every Haiku request 400s before it
-		// starts ("does not support programmatic tool calling"). "direct" is
-		// what this code actually uses: the model calls the tool itself and we
-		// resume the pause_turn.
-		{"type": "web_search_20260209", "name": "web_search",
-			"allowed_callers": []string{"direct"}},
-		// Plain client-side tools, unlike web_search above: Claude hands us the
-		// arguments and we act on them ourselves, so there is no allowed_callers
-		// restriction to work around.
-		lightTool,
-		alarmTool,
-		reminderTool,
-	}
+	tools := []map[string]any{lightTool, alarmTool, reminderTool}
 	if heard != "" {
 		system += overheardPrompt
-		// Left to find that out alone, Haiku takes the "you" in "did you lock the
-		// door" for itself and explains that it has no hands.
+		// Left to find that out alone, a small model takes the "you" in "did you
+		// lock the door" for itself and explains that it has no hands.
 		if _, named := stripWakeWord(heard, true); !named {
 			system += " Your name did not come through this time, so this is most likely one person talking to " +
 				"another. Call not_for_me unless it asks for the light, an alarm, a reminder, the time or a fact, or is " +
@@ -1567,179 +1475,119 @@ func askClaude(question, heard, taught string) (string, *bulbAction, *scheduledS
 				"anything like it. They are examples, not requests: %q", taught)
 		}
 		// Quoted, not handed over bare: a user message reads as addressed to
-		// Claude by its very position, which is the one thing not known here.
+		// the model by its very position, which is the one thing not known here.
 		content = fmt.Sprintf("The microphone overheard: %q", heard)
 		tools = append(tools, notForMeTool, listenTool)
 	} else {
 		system += tappedPrompt
 	}
 
-	messages := []map[string]any{
-		{"role": "user", "content": content},
+	// The model has no clock, and set_alarm needs one: "in twenty minutes" cannot
+	// be resolved without knowing what time it is now.
+	system += " The current time is " +
+		time.Now().In(istLocation).Format("Monday 2 January 2006, 15:04") + " IST."
+
+	reply, err := callModel(system, content, tools)
+	if err != nil {
+		return "", nil, nil, err
 	}
-	client := &http.Client{Timeout: 60 * time.Second}
-	// Fixed for the whole exchange, continuations included: switching models
-	// mid-turn would re-send an assistant turn the new model never produced.
-	model := pickModel(question)
+	usage := fmt.Sprintf("input_tokens: %d | output_tokens: %d",
+		reply.Usage.InputTokens, reply.Usage.OutputTokens)
 
-	// Usage is accumulated across pause_turn continuations so the log line
-	// reflects the whole request, not just the final leg.
-	var inputTokens, outputTokens int
 	searchUsed := false
-
-	// pause_turn continuations: re-send with the assistant turn appended until
-	// the model finishes. Bounded so a misbehaving loop can't hang the request.
-	for i := 0; i < 5; i++ {
-		body, err := json.Marshal(map[string]any{
-			"model":      model,
-			"max_tokens": voiceMaxTokens,
-			"system":     system,
-			"messages":   messages,
-			"tools":      tools,
-		})
-		if err != nil {
-			return "", nil, nil, fmt.Errorf("marshal request: %w", err)
+	for _, b := range reply.Content {
+		if b.Type == "web_search_tool_result" {
+			searchUsed = true
 		}
-
-		httpReq, err := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", bytes.NewReader(body))
-		if err != nil {
-			return "", nil, nil, fmt.Errorf("build request: %w", err)
+		// Checked here, ahead of every other tool, so it wins a turn that also
+		// moved the light: a lamp that answers a conversation it was not part
+		// of is the failure this tool exists to prevent. What was said is left
+		// out of the log, because it was not said to us.
+		if b.Type == "tool_use" && b.Name == "not_for_me" {
+			log.Printf("voice usage | model: %s | not addressed to Desky, staying silent | %s", voiceModel, usage)
+			return "", nil, nil, errNotForMe
 		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("x-api-key", apiKey)
-		httpReq.Header.Set("anthropic-version", "2023-06-01")
+	}
 
-		resp, err := client.Do(httpReq)
-		if err != nil {
-			return "", nil, nil, fmt.Errorf("anthropic unreachable: %w", err)
-		}
-		respBody, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-
-		var parsed anthropicResponse
-		if err := json.Unmarshal(respBody, &parsed); err != nil {
-			return "", nil, nil, fmt.Errorf("parse response (status %d): %w", resp.StatusCode, err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			if parsed.Error != nil {
-				return "", nil, nil, fmt.Errorf("anthropic error (%d): %s", resp.StatusCode, parsed.Error.Message)
-			}
-			return "", nil, nil, fmt.Errorf("anthropic returned %d", resp.StatusCode)
-		}
-
-		inputTokens += parsed.Usage.InputTokens
-		outputTokens += parsed.Usage.OutputTokens
-
-		var blocks []contentBlock
-		if err := json.Unmarshal(parsed.Content, &blocks); err != nil {
-			return "", nil, nil, fmt.Errorf("parse content blocks: %w", err)
-		}
-		for _, b := range blocks {
-			if b.Type == "web_search_tool_result" || (b.Type == "server_tool_use" && b.Name == "web_search") {
-				searchUsed = true
-			}
-			// Checked here, ahead of every other tool, so it wins a turn that also
-			// moved the light: a lamp that answers a conversation it was not part
-			// of is the failure this tool exists to prevent. What was said is left
-			// out of the log, because it was not said to us.
-			if b.Type == "tool_use" && b.Name == "not_for_me" {
-				log.Printf("voice usage | model: %s | not addressed to Desky, staying silent | input_tokens: %d | output_tokens: %d",
-					model, inputTokens, outputTokens)
-				return "", nil, nil, errNotForMe
-			}
-		}
-
-		if parsed.StopReason == "pause_turn" {
-			// Server-tool loop paused; echo the assistant turn back to resume.
-			messages = append(messages, map[string]any{
-				"role":    "assistant",
-				"content": parsed.Content,
-			})
+	// A tool call ends the exchange here: set_light runs on the Pi, a whole
+	// network away, and set_alarm is written to the database by the caller, so
+	// there is no tool_result to send back and nothing another turn could add.
+	// We take the arguments and go.
+	var action *bulbAction
+	var item *scheduledSpec
+	called := false
+	for _, b := range reply.Content {
+		if b.Type != "tool_use" {
 			continue
 		}
-
-		// A client-side tool call ends the exchange here rather than continuing
-		// the loop. web_search runs on Anthropic's side and pauses the turn
-		// waiting for itself; these two do not — set_light runs on the Pi, a
-		// whole network away, and set_alarm is written to the database by the
-		// caller — so there is no tool_result to send back and nothing another
-		// turn could add. We take the arguments and go.
-		var action *bulbAction
-		var item *scheduledSpec
-		called := false
-		for _, b := range blocks {
-			if b.Type != "tool_use" {
-				continue
+		switch b.Name {
+		case "listen":
+			called = true
+		case "set_light":
+			a, perr := parseBulbAction(b.Input)
+			if perr != nil {
+				return "", nil, nil, perr
 			}
-			switch b.Name {
-			case "listen":
-				called = true
-			case "set_light":
-				a, perr := parseBulbAction(b.Input)
-				if perr != nil {
-					return "", nil, nil, perr
-				}
-				action = a
-			case "set_alarm":
-				s, perr := parseAlarm(b.Input)
-				if perr != nil {
-					return "", nil, nil, perr
-				}
-				item = s
-			case "set_reminder":
-				// Resolved against the clock now rather than at store time: this
-				// is the instant the user meant by "in forty-five minutes", and
-				// anything later would quietly drift by however long the rest of
-				// the exchange takes.
-				s, perr := parseReminder(b.Input, time.Now())
-				if perr != nil {
-					return "", nil, nil, perr
-				}
-				item = s
+			action = a
+		case "set_alarm":
+			s, perr := parseAlarm(b.Input)
+			if perr != nil {
+				return "", nil, nil, perr
 			}
-		}
-
-		// Only when nothing else was asked for. Claude sometimes calls listen next
-		// to set_light, and then the request has already arrived.
-		if called && action == nil && item == nil {
-			log.Printf("voice usage | model: %s | called by name, listening for the rest | input_tokens: %d | output_tokens: %d",
-				model, inputTokens, outputTokens)
-			return "", nil, nil, errCalled
-		}
-
-		var sb strings.Builder
-		for _, b := range blocks {
-			if b.Type == "text" {
-				sb.WriteString(b.Text)
+			item = s
+		case "set_reminder":
+			// Resolved against the clock now rather than at store time: this
+			// is the instant the user meant by "in forty-five minutes", and
+			// anything later would quietly drift by however long the rest of
+			// the exchange takes.
+			s, perr := parseReminder(b.Input, time.Now())
+			if perr != nil {
+				return "", nil, nil, perr
 			}
+			item = s
 		}
-		answer := strings.TrimSpace(sb.String())
-		if answer == "" && action != nil {
-			// Claude often says nothing at all alongside a tool call, and the Pi
-			// speaks whatever lands in `answer`. Templating beats a second API
-			// round trip for a sentence this predictable.
-			answer = confirmBulb(action)
-		}
-		// A scheduled item's confirmation is not built here: it reads back the
-		// stored row, which only the caller can see. An empty answer alongside one
-		// is expected and gets filled in there.
-		if answer == "" && item == nil {
-			return "", nil, nil, fmt.Errorf("empty answer from claude")
-		}
-		// The params, not just whether there were any: this is the line you read
-		// when the light did the wrong thing, and "true" would not say what.
-		actionLog := "none"
-		if action != nil {
-			actionLog = fmt.Sprintf("%v", action.Params)
-		}
-		if item != nil {
-			actionLog += fmt.Sprintf(" %s{%02d:%02d days:%07b label:%q}",
-				item.Kind, item.Hour, item.Minute, item.Days, item.Label)
-		}
-		log.Printf("voice usage | model: %s | question: %s | search_used: %t | action: %s | input_tokens: %d | output_tokens: %d",
-			model, question, searchUsed, actionLog, inputTokens, outputTokens)
-		return answer, action, item, nil
 	}
 
-	return "", nil, nil, fmt.Errorf("claude did not finish after pause_turn continuations")
+	// Only when nothing else was asked for. The model sometimes calls listen next
+	// to set_light, and then the request has already arrived.
+	if called && action == nil && item == nil {
+		log.Printf("voice usage | model: %s | called by name, listening for the rest | %s", voiceModel, usage)
+		return "", nil, nil, errCalled
+	}
+
+	var sb strings.Builder
+	for _, b := range reply.Content {
+		switch b.Type {
+		case "web_search_tool_result":
+			sb.Reset() // whatever came before was "let me look that up"
+		case "text":
+			sb.WriteString(b.Text)
+		}
+	}
+	answer := strings.TrimSpace(sb.String())
+	if answer == "" && action != nil {
+		// The model often says nothing at all alongside a tool call, and the Pi
+		// speaks whatever lands in `answer`. Templating beats a second API
+		// round trip for a sentence this predictable.
+		answer = confirmBulb(action)
+	}
+	// A scheduled item's confirmation is not built here: it reads back the
+	// stored row, which only the caller can see. An empty answer alongside one
+	// is expected and gets filled in there.
+	if answer == "" && item == nil {
+		return "", nil, nil, fmt.Errorf("empty answer from %s (stop_reason: %s)", voiceModel, reply.StopReason)
+	}
+	// The params, not just whether there were any: this is the line you read
+	// when the light did the wrong thing, and "true" would not say what.
+	actionLog := "none"
+	if action != nil {
+		actionLog = fmt.Sprintf("%v", action.Params)
+	}
+	if item != nil {
+		actionLog += fmt.Sprintf(" %s{%02d:%02d days:%07b label:%q}",
+			item.Kind, item.Hour, item.Minute, item.Days, item.Label)
+	}
+	log.Printf("voice usage | model: %s | question: %s | search_used: %t | action: %s | %s",
+		voiceModel, question, searchUsed, actionLog, usage)
+	return answer, action, item, nil
 }

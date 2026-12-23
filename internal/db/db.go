@@ -469,7 +469,7 @@ func (d *DB) SetVoiceThinking(question string) (VoiceConversation, error) {
 	return d.GetVoice()
 }
 
-// SetVoiceAnswered stores Claude's answer and flips state to 'answered'. The
+// SetVoiceAnswered stores the model's answer and flips state to 'answered'. The
 // question comes along because 'thinking' may have been set without it.
 func (d *DB) SetVoiceAnswered(question, answer string) (VoiceConversation, error) {
 	if _, err := d.conn.Exec(
